@@ -1,0 +1,57 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Protocol self-check (05 03 framing)
+        run: |
+          swift ID208Companion/ID208Protocol.swift Tests/protocol_check.swift
+
+      - name: Build (unsigned, Release, iphoneos)
+        run: |
+          xcodebuild -project ID208Companion.xcodeproj -scheme ID208Companion \
+            -sdk iphoneos -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build | tee build.log || { grep -E "error:" build.log; exit 1; }
+
+      - name: Package IPA
+        run: |
+          APP=build/Build/Products/Release-iphoneos/ID208Companion.app
+          test -d "$APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          ls -la Payload/ID208Companion.app
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Payload/ID208Companion.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/ID208Companion.app/Info.plist
+          file Payload/ID208Companion.app/ID208Companion
+          zip -qry ID208Companion-unsigned.ipa Payload
+          ls -la ID208Companion-unsigned.ipa
+          shasum -a 256 ID208Companion-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ID208Companion-unsigned-ipa
+          path: ID208Companion-unsigned.ipa
+          if-no-files-found: error

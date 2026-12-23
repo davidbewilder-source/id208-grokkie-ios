@@ -1,0 +1,536 @@
+import Foundation
+import CoreBluetooth
+import UIKit
+import Combine
+
+struct PacketLogEntry: Identifiable, Equatable {
+    let id = UUID()
+    let time: Date
+    let direction: String   // RX / TX / INFO / ERR
+    let text: String
+}
+
+struct VoiceLogEntry: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var time: Date
+    var mode: String
+    var bytes: Int
+    var transcript: String
+    var action: String
+    var reply: String
+    var status: String
+}
+
+enum VoiceMode: String, CaseIterable, Identifiable, Codable {
+    case auto, note, grokkie
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .note: return "Always Work Note"
+        case .grokkie: return "Grokkie"
+        }
+    }
+}
+
+/// CoreBluetooth central with state restoration so iOS relaunches / wakes the app in the
+/// background whenever the ID208 Plus sends a notification (e.g. the Alexa button).
+final class WatchBLEManager: NSObject, ObservableObject {
+    static let shared = WatchBLEManager()
+
+    static let restoreIdentifier = "com.kohl.id208companion.central"
+    private static let savedPeripheralKey = "id208.savedPeripheralUUID"
+    private static let voiceModeKey = "id208.voiceMode"
+    private static let voiceLogKey = "id208.voiceLog"
+
+    @Published private(set) var stateLabel = "Starting"
+    @Published private(set) var isConnected = false
+    @Published private(set) var isScanning = false
+    @Published private(set) var backgroundReady = false
+    @Published private(set) var deviceName = ""
+    @Published private(set) var batteryText = ""
+    @Published private(set) var deviceInfoText = ""
+    @Published private(set) var discovered: [CBPeripheral] = []
+    @Published private(set) var packetLog: [PacketLogEntry] = []
+    @Published private(set) var voiceLog: [VoiceLogEntry] = []
+    @Published private(set) var lastVoiceStatus = ""
+    @Published private(set) var streaming = false
+    @Published private(set) var streamBytes = 0
+    @Published var voiceMode: VoiceMode = .auto {
+        didSet { UserDefaults.standard.set(voiceMode.rawValue, forKey: Self.voiceModeKey) }
+    }
+
+    private var central: CBCentralManager!
+    private var peripheral: CBPeripheral?
+    private var writeChar: CBCharacteristic?
+    private var notifyChar: CBCharacteristic?
+    private var savedUUID: UUID?
+
+    // write queue (serialised, paced)
+    private var txQueue: [Data] = []
+    private var txBusy = false
+
+    // voice stream state
+    private var voiceBuffer = Data()
+    private var streamActive = false
+    private var endHandled = false
+    private var lastSeq: Int? = nil
+
+    // bind helper
+    private var bindPending = false
+
+    private override init() {
+        super.init()
+        if let s = UserDefaults.standard.string(forKey: Self.savedPeripheralKey) { savedUUID = UUID(uuidString: s) }
+        if let m = UserDefaults.standard.string(forKey: Self.voiceModeKey), let vm = VoiceMode(rawValue: m) { voiceMode = vm }
+        if let d = UserDefaults.standard.data(forKey: Self.voiceLogKey),
+           let v = try? JSONDecoder().decode([VoiceLogEntry].self, from: d) { voiceLog = v }
+        central = CBCentralManager(delegate: self, queue: nil, options: [
+            CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier,
+            CBCentralManagerOptionShowPowerAlertKey: true,
+        ])
+    }
+
+    // MARK: logging
+
+    func log(_ direction: String, _ text: String) {
+        let e = PacketLogEntry(time: Date(), direction: direction, text: text)
+        packetLog.append(e)
+        if packetLog.count > 1500 { packetLog.removeFirst(packetLog.count - 1500) }
+    }
+
+    func clearLog() { packetLog.removeAll() }
+
+    var packetLogText: String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return packetLog.map { "\(f.string(from: $0.time))  \($0.direction)  \($0.text)" }.joined(separator: "\n")
+    }
+
+    // MARK: connection control
+
+    func startScan() {
+        guard central.state == .poweredOn else { log("ERR", "Bluetooth not powered on"); return }
+        discovered.removeAll()
+        isScanning = true
+        stateLabel = "Scanning"
+        // Unfiltered scan so the watch shows up even if it doesn't advertise 0AF0.
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        log("INFO", "Scanning for watches...")
+    }
+
+    func stopScan() {
+        if central.isScanning { central.stopScan() }
+        isScanning = false
+    }
+
+    func connect(_ p: CBPeripheral) {
+        stopScan()
+        peripheral = p
+        p.delegate = self
+        savedUUID = p.identifier
+        UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.savedPeripheralKey)
+        deviceName = p.name ?? "ID208 Plus"
+        stateLabel = "Connecting"
+        log("INFO", "Connecting to \(p.name ?? p.identifier.uuidString)")
+        central.connect(p, options: nil)
+    }
+
+    func disconnect() {
+        savedUUID = nil
+        UserDefaults.standard.removeObject(forKey: Self.savedPeripheralKey)
+        if let p = peripheral { central.cancelPeripheralConnection(p) }
+        stateLabel = "Disconnected"
+    }
+
+    func forgetAndRescan() {
+        disconnect()
+        peripheral = nil
+        writeChar = nil
+        notifyChar = nil
+        startScan()
+    }
+
+    /// Legacy bind (04 01 ...) for when the watch sits on the binding screen.
+    func bindLegacy() {
+        guard isConnected else { log("ERR", "Not connected"); return }
+        bindPending = true
+        log("INFO", "Bind (legacy): sending 04 01")
+        enqueue(Data(ID208Protocol.bindStart))
+    }
+
+    private func reconnectSaved() {
+        guard central.state == .poweredOn, let uuid = savedUUID else { return }
+        if let p = peripheral, p.identifier == uuid, p.state == .connected || p.state == .connecting { return }
+        let known = central.retrievePeripherals(withIdentifiers: [uuid])
+        if let p = known.first {
+            peripheral = p
+            p.delegate = self
+            deviceName = p.name ?? "ID208 Plus"
+            if p.state == .connected {
+                isConnected = true
+                p.discoverServices(nil)
+            } else {
+                stateLabel = "Waiting for watch"
+                // Pending connection: never times out; iOS connects whenever the watch is in range,
+                // even if the app is suspended.
+                central.connect(p, options: nil)
+                log("INFO", "Queued reconnect to saved watch \(p.name ?? uuid.uuidString)")
+            }
+        } else {
+            log("INFO", "Saved watch not known to iOS yet; scanning")
+            startScan()
+        }
+    }
+
+    private func refreshState() {
+        if central.state != .poweredOn {
+            switch central.state {
+            case .poweredOff: stateLabel = "Bluetooth off"
+            case .unauthorized: stateLabel = "Bluetooth permission denied"
+            case .unsupported: stateLabel = "Bluetooth unsupported"
+            default: stateLabel = "Bluetooth unavailable"
+            }
+            backgroundReady = false
+            return
+        }
+        if isConnected {
+            stateLabel = backgroundReady ? "Connected · Background Ready" : "Connected"
+        } else if isScanning {
+            stateLabel = "Scanning"
+        } else if savedUUID != nil {
+            stateLabel = "Waiting for watch (auto-reconnect)"
+        } else {
+            stateLabel = "Not connected"
+        }
+    }
+
+    // MARK: writes
+
+    func enqueue(_ d: Data) {
+        txQueue.append(d)
+        pumpTx()
+    }
+
+    func enqueue(_ chunks: [Data]) {
+        txQueue.append(contentsOf: chunks)
+        pumpTx()
+    }
+
+    func sendText(_ message: String) {
+        let chunks = ID208Protocol.watchTextChunks(message)
+        log("INFO", "Pushing to watch: \(message) (\(chunks.count) chunk(s))")
+        enqueue(chunks)
+    }
+
+    private func pumpTx() {
+        guard !txBusy, !txQueue.isEmpty, let p = peripheral, let c = writeChar, p.state == .connected else { return }
+        let d = txQueue.removeFirst()
+        let type: CBCharacteristicWriteType = c.properties.contains(.write) ? .withResponse : .withoutResponse
+        txBusy = true
+        p.writeValue(d, for: c, type: type)
+        log("TX", "[0AF6] " + ID208Protocol.hex(d))
+        let delay = type == .withResponse ? 0.03 : 0.12
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            self.txBusy = false
+            self.pumpTx()
+        }
+    }
+
+    // MARK: incoming frames
+
+    private func handle(_ data: Data, channel: String) {
+        let b = [UInt8](data)
+        log("RX", "[\(channel)] " + ID208Protocol.hex(data))
+        guard b.count >= 2 else { return }
+
+        // 1. 07 40 ... watch event -> echo exact bytes
+        if b[0] == 0x07 && b[1] == 0x40 {
+            enqueue(data)
+            return
+        }
+
+        // 2. 11 10 Alexa button -> 11 10 00 (Listening)
+        if b[0] == 0x11 && b[1] == 0x10 {
+            log("INFO", "Alexa button (11 10) -> replying 11 10 00")
+            enqueue(Data(ID208Protocol.alexaAccept))
+            return
+        }
+
+        // 3. 11 01 voice stream start
+        if b[0] == 0x11 && b[1] == 0x01 {
+            voiceBuffer = Data()
+            streamActive = true
+            endHandled = false
+            lastSeq = nil
+            streaming = true
+            streamBytes = 0
+            log("INFO", "Voice stream start")
+            return
+        }
+
+        // 4. 11 02 <seq> <len_lo> <len_hi> <payload>
+        if b[0] == 0x11 && b[1] == 0x02 {
+            guard b.count > 5 else { return }
+            if !streamActive { streamActive = true; endHandled = false; streaming = true }
+            let seq = Int(b[2])
+            if let ls = lastSeq, seq == ls { return } // duplicate notification
+            lastSeq = seq
+            let declared = Int(b[3]) | (Int(b[4]) << 8)
+            var payload = Array(b[5...])
+            if declared > 0 && declared < payload.count { payload = Array(payload.prefix(declared)) }
+            voiceBuffer.append(contentsOf: payload)
+            streamBytes = voiceBuffer.count
+            return
+        }
+
+        // 5. 11 03 end of speech (watch repeats it; handle once per stream)
+        if b[0] == 0x11 && b[1] == 0x03 {
+            if endHandled { return }
+            endHandled = true
+            streamActive = false
+            streaming = false
+            enqueue(Data(ID208Protocol.voiceEndAck))
+            let audio = voiceBuffer
+            voiceBuffer = Data()
+            log("INFO", "Voice stream end: \(audio.count) mSBC bytes, ACK 11 03 00 sent")
+            uploadVoice(audio)
+            return
+        }
+
+        if let bat = ID208Protocol.parseBattery(b) {
+            batteryText = "\(bat.level)% (\(bat.voltageMV) mV)"
+            return
+        }
+        if let info = ID208Protocol.parseDeviceInfo(b) {
+            deviceInfoText = "ID \(info.deviceId) · FW \(info.firmware) · battery \(info.battery)% · " +
+                (info.paired == 1 ? "bound" : "not bound (pair=\(info.paired))")
+            if batteryText.isEmpty { batteryText = "\(info.battery)%" }
+            return
+        }
+        if bindPending, let ch = ID208Protocol.parseBindChallenge(b) {
+            bindPending = false
+            let auth = ID208Protocol.bindAuth(challenge: ch.challenge, mac: ch.mac)
+            log("INFO", "Bind challenge received; sending auth")
+            enqueue(Data([0x03, 0x23, 0x02, 0x00]))
+            enqueue(Data(auth))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.enqueue(Data(ID208Protocol.getDeviceInfo))
+            }
+            return
+        }
+        // 07 01 media buttons from the watch -> forward to PC media control
+        if b[0] == 0x07 && b[1] == 0x01 && b.count >= 3 {
+            let action: String?
+            switch b[2] {
+            case 0x01, 0x02: action = "play_pause"
+            case 0x04: action = "prev"
+            case 0x05: action = "next"
+            default: action = nil
+            }
+            if let a = action {
+                Task { _ = try? await WatchAPI.shared.mediaControl(a) }
+            }
+        }
+    }
+
+    // MARK: voice upload
+
+    private func uploadVoice(_ audio: Data) {
+        guard !audio.isEmpty else {
+            lastVoiceStatus = "Empty voice stream"
+            return
+        }
+        var bg: UIBackgroundTaskIdentifier = .invalid
+        bg = UIApplication.shared.beginBackgroundTask(withName: "id208.voiceUpload") {
+            if bg != .invalid { UIApplication.shared.endBackgroundTask(bg); bg = .invalid }
+        }
+        let mode = voiceMode
+        lastVoiceStatus = "Uploading \(audio.count) bytes (\(mode.label))..."
+        Task { [weak self] in
+            guard let self = self else { return }
+            var entry = VoiceLogEntry(time: Date(), mode: mode.label, bytes: audio.count, transcript: "", action: "", reply: "", status: "")
+            do {
+                let res = try await WatchAPI.shared.uploadVoiceBackground(audio, mode: mode.rawValue)
+                entry.transcript = res.transcript ?? ""
+                entry.action = res.action ?? ""
+                entry.reply = res.reply ?? ""
+                entry.status = (res.ok ?? false) ? "ok" : ("server: " + (res.error ?? "not ok"))
+                let reply = (res.reply?.isEmpty == false ? res.reply! : (res.transcript ?? ""))
+                if !reply.isEmpty {
+                    await MainActor.run { self.sendText(reply) }
+                } else {
+                    await MainActor.run { self.sendText("No reply") }
+                }
+            } catch {
+                entry.status = "failed: \(error.localizedDescription)"
+                await MainActor.run { self.sendText("Grokkie offline: voice saved") }
+                self.savePendingAudio(audio, mode: mode.rawValue)
+            }
+            await MainActor.run {
+                self.lastVoiceStatus = entry.status
+                self.voiceLog.insert(entry, at: 0)
+                if self.voiceLog.count > 100 { self.voiceLog.removeLast(self.voiceLog.count - 100) }
+                if let d = try? JSONEncoder().encode(self.voiceLog) {
+                    UserDefaults.standard.set(d, forKey: Self.voiceLogKey)
+                }
+                self.log("INFO", "Voice result: \(entry.status) transcript=\(entry.transcript) reply=\(entry.reply)")
+                if bg != .invalid { UIApplication.shared.endBackgroundTask(bg); bg = .invalid }
+            }
+        }
+    }
+
+    /// Keep audio that couldn't be uploaded (offline / boat) so nothing is lost.
+    private func savePendingAudio(_ audio: Data, mode: String) {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("pending_voice", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = "voice_\(Int(Date().timeIntervalSince1970))_\(mode).msbc"
+        try? audio.write(to: dir.appendingPathComponent(name))
+    }
+
+    func clearVoiceLog() {
+        voiceLog.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.voiceLogKey)
+    }
+}
+
+extension WatchBLEManager: CBCentralManagerDelegate {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        log("INFO", "Bluetooth state: \(central.state.rawValue)")
+        if central.state == .poweredOn { reconnectSaved() }
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        log("INFO", "Restored by iOS in background")
+        if let ps = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
+            for p in ps {
+                p.delegate = self
+                peripheral = p
+                deviceName = p.name ?? "ID208 Plus"
+                if savedUUID == nil {
+                    savedUUID = p.identifier
+                    UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.savedPeripheralKey)
+                }
+                if p.state == .connected {
+                    isConnected = true
+                    if let svcs = p.services, !svcs.isEmpty {
+                        for s in svcs {
+                            for c in s.characteristics ?? [] {
+                                if c.uuid == CBUUID(string: ID208Protocol.writeUUID) { writeChar = c }
+                                if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) {
+                                    notifyChar = c
+                                    if !c.isNotifying { p.setNotifyValue(true, for: c) }
+                                    backgroundReady = c.isNotifying
+                                }
+                            }
+                        }
+                    } else {
+                        p.discoverServices(nil)
+                    }
+                }
+            }
+        }
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
+        let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let hasService = services.contains(CBUUID(string: ID208Protocol.serviceUUID))
+        let looksLikeWatch = hasService || advName.localizedCaseInsensitiveContains("ID208")
+            || advName.localizedCaseInsensitiveContains("veryfit") || advName.localizedCaseInsensitiveContains("ID2")
+        guard looksLikeWatch else { return }
+        if !discovered.contains(where: { $0.identifier == p.identifier }) {
+            discovered.append(p)
+            log("INFO", "Found \(advName.isEmpty ? p.identifier.uuidString : advName) rssi \(RSSI)")
+        }
+        // Auto-pick the saved watch if it shows up again with a new identity.
+        if let s = savedUUID, p.identifier == s, peripheral == nil { connect(p) }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        isConnected = true
+        deviceName = p.name ?? "ID208 Plus"
+        log("INFO", "Connected to \(deviceName)")
+        p.delegate = self
+        p.discoverServices(nil)
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        log("ERR", "Connect failed: \(error?.localizedDescription ?? "unknown")")
+        isConnected = false
+        if savedUUID == p.identifier && central.state == .poweredOn {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reconnectSaved() }
+        }
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        isConnected = false
+        backgroundReady = false
+        writeChar = nil
+        notifyChar = nil
+        streaming = false
+        streamActive = false
+        txQueue.removeAll()
+        txBusy = false
+        log("INFO", "Disconnected\(error != nil ? ": " + error!.localizedDescription : "")")
+        if savedUUID == p.identifier && central.state == .poweredOn {
+            p.delegate = self
+            central.connect(p, options: nil)   // pending reconnect
+            log("INFO", "Auto-reconnect queued")
+        }
+        refreshState()
+    }
+}
+
+extension WatchBLEManager: CBPeripheralDelegate {
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        if let e = error { log("ERR", "Service discovery: \(e.localizedDescription)") }
+        for s in p.services ?? [] {
+            p.discoverCharacteristics(nil, for: s)
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        for c in service.characteristics ?? [] {
+            if c.uuid == CBUUID(string: ID208Protocol.writeUUID) { writeChar = c }
+            if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) || c.uuid == CBUUID(string: ID208Protocol.bulkNotifyUUID) {
+                if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) { notifyChar = c }
+                p.setNotifyValue(true, for: c)
+            }
+        }
+        if service.uuid == CBUUID(string: ID208Protocol.serviceUUID) {
+            log("INFO", "ID208 service 0AF0 found; enabling notifications")
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
+        if let e = error { log("ERR", "Notify \(c.uuid): \(e.localizedDescription)"); return }
+        log("INFO", "Notifications \(c.isNotifying ? "on" : "off") for \(c.uuid.uuidString.prefix(8))")
+        if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) {
+            backgroundReady = c.isNotifying
+            if c.isNotifying {
+                enqueue(Data(ID208Protocol.getDeviceInfo))
+                enqueue(Data(ID208Protocol.getBattery))
+            }
+            refreshState()
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        if let e = error { log("ERR", "RX error: \(e.localizedDescription)"); return }
+        guard let d = c.value else { return }
+        let chan = c.uuid == CBUUID(string: ID208Protocol.bulkNotifyUUID) ? "0AF2" : "0AF7"
+        handle(d, channel: chan)
+    }
+
+    func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        if let e = error { log("ERR", "Write failed: \(e.localizedDescription)") }
+    }
+}

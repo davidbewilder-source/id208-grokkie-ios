@@ -1,0 +1,431 @@
+import SwiftUI
+import UIKit
+import CoreBluetooth
+
+@main
+struct ID208CompanionApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .preferredColorScheme(.dark)
+                .environmentObject(WatchBLEManager.shared)
+                .environmentObject(NotesStore.shared)
+        }
+    }
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Touch the singleton so the restoring CBCentralManager exists as early as possible.
+        _ = WatchBLEManager.shared
+        _ = BackgroundVoiceUploader.shared
+        return true
+    }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        BackgroundVoiceUploader.shared.backgroundCompletionHandler = completionHandler
+    }
+}
+
+struct RootView: View {
+    var body: some View {
+        TabView {
+            WatchTab()
+                .tabItem { Label("Grokkie", systemImage: "applewatch") }
+            NotesTab()
+                .tabItem { Label("Work Notes", systemImage: "note.text") }
+            BotsTab()
+                .tabItem { Label("Bots", systemImage: "chart.line.uptrend.xyaxis") }
+            MediaLogTab()
+                .tabItem { Label("Media & Log", systemImage: "music.note.list") }
+        }
+        .tint(.teal)
+    }
+}
+
+// MARK: - shared bits
+
+struct Card<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            content
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(white: 0.11))
+        .cornerRadius(14)
+    }
+}
+
+func timeString(_ d: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "MMM d, h:mm:ss a"
+    return f.string(from: d)
+}
+
+// MARK: - Tab 1: Watch / Grokkie
+
+struct WatchTab: View {
+    @EnvironmentObject var ble: WatchBLEManager
+    @State private var testMessage = "Hello from Grokkie"
+    @State private var serverBase = WatchAPI.shared.base
+    @State private var showPicker = false
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 14) {
+                    Card(title: "Connection") {
+                        HStack {
+                            Circle().fill(ble.isConnected ? Color.green : (ble.isScanning ? Color.yellow : Color.orange))
+                                .frame(width: 12, height: 12)
+                            Text(ble.stateLabel).font(.title3.bold())
+                        }
+                        if !ble.deviceName.isEmpty { Text(ble.deviceName).foregroundColor(.secondary) }
+                        if !ble.batteryText.isEmpty { Text("Battery: \(ble.batteryText)") }
+                        if !ble.deviceInfoText.isEmpty { Text(ble.deviceInfoText).font(.footnote).foregroundColor(.secondary) }
+                        HStack {
+                            Button(ble.isScanning ? "Stop scan" : "Connect / Scan") {
+                                if ble.isScanning { ble.stopScan() } else { ble.startScan(); showPicker = true }
+                            }.buttonStyle(.borderedProminent)
+                            Button("Bind (legacy)") { ble.bindLegacy() }
+                                .buttonStyle(.bordered).disabled(!ble.isConnected)
+                        }
+                        HStack {
+                            Button("Forget watch") { ble.forgetAndRescan() }.buttonStyle(.bordered)
+                            if ble.backgroundReady {
+                                Label("Background ready", systemImage: "moon.zzz.fill").font(.footnote).foregroundColor(.teal)
+                            }
+                        }
+                        if showPicker || !ble.discovered.isEmpty {
+                            ForEach(ble.discovered, id: \.identifier) { p in
+                                Button {
+                                    ble.connect(p); showPicker = false
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "applewatch")
+                                        Text(p.name ?? "Unknown")
+                                        Spacer()
+                                        Text(String(p.identifier.uuidString.prefix(8))).font(.caption).foregroundColor(.secondary)
+                                    }
+                                }.buttonStyle(.bordered)
+                            }
+                            if ble.discovered.isEmpty && ble.isScanning {
+                                Text("Looking for ID208 Plus...").font(.footnote).foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    Card(title: "Voice Mode") {
+                        Picker("Voice mode", selection: $ble.voiceMode) {
+                            ForEach(VoiceMode.allCases) { m in Text(m.label).tag(m) }
+                        }.pickerStyle(.segmented)
+                        Text("Press the Alexa button on the watch and talk. Works while this app is in the background or the phone is locked.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if ble.streaming {
+                            Label("Receiving voice... \(ble.streamBytes) bytes", systemImage: "waveform").foregroundColor(.teal)
+                        }
+                        if !ble.lastVoiceStatus.isEmpty {
+                            Text("Last: \(ble.lastVoiceStatus)").font(.footnote)
+                        }
+                    }
+
+                    Card(title: "Send to Watch") {
+                        TextField("Message", text: $testMessage).textFieldStyle(.roundedBorder)
+                        Button("Send (05 03)") { ble.sendText(testMessage) }
+                            .buttonStyle(.borderedProminent).disabled(!ble.isConnected || testMessage.isEmpty)
+                    }
+
+                    Card(title: "Voice Transcript & Reply Log") {
+                        if ble.voiceLog.isEmpty {
+                            Text("No voice messages yet.").foregroundColor(.secondary)
+                        }
+                        ForEach(ble.voiceLog) { v in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(timeString(v.time)) · \(v.mode) · \(v.bytes) B").font(.caption).foregroundColor(.secondary)
+                                if !v.transcript.isEmpty { Text("You: \(v.transcript)") }
+                                if !v.reply.isEmpty { Text("Reply: \(v.reply)").foregroundColor(.teal) }
+                                Text(v.status).font(.caption2).foregroundColor(v.status == "ok" ? .green : .orange)
+                            }
+                            Divider()
+                        }
+                        if !ble.voiceLog.isEmpty {
+                            Button("Clear voice log") { ble.clearVoiceLog() }.font(.footnote)
+                        }
+                    }
+
+                    Card(title: "Server") {
+                        TextField("Server base URL", text: $serverBase)
+                            .textFieldStyle(.roundedBorder)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .keyboardType(.URL)
+                        Button("Save server URL") { WatchAPI.shared.base = serverBase; serverBase = WatchAPI.shared.base }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                .padding()
+            }
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("ID208 · Grokkie")
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+// MARK: - Tab 2: Work Notes
+
+struct NotesTab: View {
+    @EnvironmentObject var notes: NotesStore
+    @State private var draft = ""
+    @State private var tags = ""
+    @State private var filter = ""
+
+    var filtered: [WorkNote] {
+        let all = notes.sorted
+        guard !filter.isEmpty else { return all }
+        return all.filter { $0.text.localizedCaseInsensitiveContains(filter) || $0.tags.joined(separator: " ").localizedCaseInsensitiveContains(filter) }
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 10) {
+                VStack(spacing: 8) {
+                    TextEditor(text: $draft)
+                        .frame(minHeight: 70, maxHeight: 110)
+                        .padding(6)
+                        .background(Color(white: 0.13))
+                        .cornerRadius(10)
+                    HStack {
+                        TextField("tags, comma separated", text: $tags).textFieldStyle(.roundedBorder)
+                        Button("Add") {
+                            let t = tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                            notes.add(draft, tags: t)
+                            draft = ""; tags = ""
+                        }.buttonStyle(.borderedProminent).disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    HStack {
+                        Button {
+                            Task { await notes.sync() }
+                        } label: { Label("Sync with PC", systemImage: "arrow.triangle.2.circlepath") }
+                        .buttonStyle(.borderedProminent)
+                        Spacer()
+                        Text("\(notes.notes.count) note(s)").font(.footnote).foregroundColor(.secondary)
+                    }
+                    if !notes.status.isEmpty { Text(notes.status).font(.footnote).foregroundColor(.secondary) }
+                    TextField("Filter", text: $filter).textFieldStyle(.roundedBorder)
+                }
+                .padding(.horizontal)
+
+                List {
+                    ForEach(filtered) { n in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(n.text)
+                            HStack {
+                                Text(n.t.replacingOccurrences(of: "T", with: " "))
+                                if !n.tags.isEmpty { Text(n.tags.map { "#" + $0 }.joined(separator: " ")) }
+                                Text(n.source)
+                            }.font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    .onDelete { idx in
+                        let ids = Set(idx.map { filtered[$0].id })
+                        notes.delete(ids)
+                    }
+                }
+                .listStyle(.plain)
+            }
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("Work Notes")
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+// MARK: - Tab 3: Bots
+
+struct BotsTab: View {
+    @EnvironmentObject var ble: WatchBLEManager
+    @State private var status: BotStatus?
+    @State private var error = ""
+    @State private var loading = false
+    @State private var updated: Date?
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 14) {
+                    Card(title: "APEX") {
+                        if let a = status?.apex {
+                            row("State", a.state); row("Mode", a.mode)
+                            if let t = a.trades { row("Trades", "\(t)") }
+                            if let p = a.net_pnl { row("Net PnL", String(format: "%.2f", p)) }
+                            if let b = a.active_bots { row("Active bots", "\(b)") }
+                        } else { Text("—").foregroundColor(.secondary) }
+                    }
+                    Card(title: "Sniper") {
+                        if let s = status?.sniper {
+                            row("State", s.state); row("Mode", s.mode)
+                            if let o = s.open_positions { row("Open positions", "\(o)") }
+                            if let b = s.enabled_books { row("Books", b.joined(separator: ", ")) }
+                        } else { Text("—").foregroundColor(.secondary) }
+                    }
+                    Card(title: "2x or Die") {
+                        if let x = status?.twox {
+                            row("State", x.state)
+                            if let r = x.record {
+                                row("Record", "\(r.W ?? 0)-\(r.L ?? 0)")
+                                if let u = r.units { row("Units", String(format: "%.2f", u)) }
+                                if let roi = r.roi_pct { row("ROI", String(format: "%.2f%%", roi)) }
+                            }
+                        } else { Text("—").foregroundColor(.secondary) }
+                    }
+                    if let s = status?.short { Card(title: "Summary") { Text(s).font(.footnote) } }
+                    if !error.isEmpty { Text(error).foregroundColor(.orange).font(.footnote) }
+                    HStack {
+                        Button(loading ? "Refreshing..." : "Refresh") { Task { await refresh() } }.buttonStyle(.bordered)
+                        Button("Push to Watch") {
+                            if let s = status?.short ?? summaryFallback() { ble.sendText("Bots: " + s) }
+                        }.buttonStyle(.borderedProminent).disabled(!ble.isConnected || status == nil)
+                    }
+                    if let u = updated { Text("Updated \(timeString(u))").font(.caption).foregroundColor(.secondary) }
+                }
+                .padding()
+            }
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("Bots")
+            .refreshable { await refresh() }
+            .onAppear { Task { await refresh() } }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    func row(_ k: String, _ v: String?) -> some View {
+        HStack { Text(k).foregroundColor(.secondary); Spacer(); Text(v ?? "—") }.font(.subheadline)
+    }
+
+    func summaryFallback() -> String? { status == nil ? nil : "status" }
+
+    @MainActor
+    func refresh() async {
+        loading = true
+        defer { loading = false }
+        do {
+            status = try await WatchAPI.shared.botStatus()
+            updated = Date()
+            error = ""
+        } catch {
+            self.error = "Can't reach KOHLSPC (\(error.localizedDescription)). Is Tailscale on?"
+        }
+    }
+}
+
+// MARK: - Tab 4: Media & Log
+
+struct MediaLogTab: View {
+    @EnvironmentObject var ble: WatchBLEManager
+    @State private var query = ""
+    @State private var mediaStatus = ""
+    @State private var nowPlaying = ""
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 12) {
+                Card(title: "YouTube Music (on KOHLSPC)") {
+                    HStack {
+                        mediaButton("backward.fill", "prev")
+                        mediaButton("playpause.fill", "play_pause")
+                        mediaButton("forward.fill", "next")
+                        mediaButton("speaker.minus.fill", "vol_down")
+                        mediaButton("speaker.plus.fill", "vol_up")
+                    }
+                    HStack {
+                        TextField("Search YouTube Music", text: $query).textFieldStyle(.roundedBorder)
+                        Button("Play") {
+                            Task {
+                                do { let r = try await WatchAPI.shared.youtubeMusic(query); mediaStatus = (r.ok ?? false) ? "Opened: \(r.url ?? query)" : "Failed: \(r.error ?? "")" }
+                                catch { mediaStatus = "Failed: \(error.localizedDescription)" }
+                            }
+                        }.buttonStyle(.bordered).disabled(query.isEmpty)
+                    }
+                    HStack {
+                        Button("Now playing") {
+                            Task {
+                                do { let n = try await WatchAPI.shared.nowPlaying(); nowPlaying = (n.ok ?? false) ? [n.title, n.artist].compactMap { $0 }.joined(separator: " - ") : (n.detail ?? "Nothing found") }
+                                catch { nowPlaying = "Failed: \(error.localizedDescription)" }
+                            }
+                        }.buttonStyle(.bordered)
+                        Button("Push title to watch") { if !nowPlaying.isEmpty { ble.sendText(nowPlaying) } }
+                            .buttonStyle(.bordered).disabled(!ble.isConnected || nowPlaying.isEmpty)
+                    }
+                    if !nowPlaying.isEmpty { Text(nowPlaying).font(.footnote) }
+                    if !mediaStatus.isEmpty { Text(mediaStatus).font(.footnote).foregroundColor(.secondary) }
+                }
+                .padding(.horizontal)
+
+                HStack {
+                    Text("Packet Log").font(.headline)
+                    Spacer()
+                    Button("Copy") { UIPasteboard.general.string = ble.packetLogText }
+                    Button("Clear") { ble.clearLog() }
+                }
+                .padding(.horizontal)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(ble.packetLog) { e in
+                                Text("\(logTime(e.time)) \(e.direction) \(e.text)")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(color(e.direction))
+                                    .id(e.id)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+                    .onChange(of: ble.packetLog.count) { _ in
+                        if let last = ble.packetLog.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+            }
+            .padding(.top, 8)
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("Media & Log")
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    func mediaButton(_ icon: String, _ action: String) -> some View {
+        Button {
+            Task {
+                do {
+                    let r = try await WatchAPI.shared.mediaControl(action)
+                    mediaStatus = (r.ok ?? false) ? "Sent \(action)" : "Failed: \(r.error ?? "")"
+                    if let n = r.now_playing, n.ok ?? false { nowPlaying = [n.title, n.artist].compactMap { $0 }.joined(separator: " - ") }
+                } catch { mediaStatus = "Failed: \(error.localizedDescription)" }
+            }
+        } label: {
+            Image(systemName: icon).frame(maxWidth: .infinity)
+        }.buttonStyle(.bordered)
+    }
+
+    func logTime(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f.string(from: d)
+    }
+
+    func color(_ dir: String) -> Color {
+        switch dir {
+        case "TX": return .teal
+        case "RX": return .white
+        case "ERR": return .red
+        default: return .gray
+        }
+    }
+}
