@@ -220,6 +220,29 @@ final class WatchBLEManager: NSObject, ObservableObject {
         pumpTx()
     }
 
+    // MARK: enable watch ANCS + "Other" notifications (VeryFit deleted, so no in-app toggle)
+
+    @Published private(set) var ancsStatus = ""
+
+    /// Turn on the watch's notification-centre master switch, all per-app switches including
+    /// "Other" (where our sideloaded app's iPhone notifications land), and open ANCS, then read
+    /// the switches back. Replies (03 30 / 06 30 / 02 10) are logged in Media & Log.
+    func enableWatchANCS(manual: Bool = false) {
+        guard isConnected else {
+            if manual { ancsStatus = "Watch not connected" }
+            return
+        }
+        let seq = ID208Protocol.enableANCSOtherSequence()
+        log("INFO", "Enable watch ANCS (Other)\(manual ? " (manual)" : " (on connect)"): " +
+            seq.map { ID208Protocol.hex($0) }.joined(separator: " | "))
+        for p in seq { enqueue(Data(p)) }
+        ancsStatus = "Sent\(manual ? "" : " on connect") \(Self.hhmm.string(from: Date())); watch replies appear in Media & Log"
+    }
+
+    private static let hhmm: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "h:mm a"; return f
+    }()
+
     // MARK: replies -> watch (iOS notification / ANCS first, safe BLE fallback)
 
     private static let ancsBLEBackupKey = "id208.ancsBleBackup"
@@ -449,6 +472,18 @@ final class WatchBLEManager: NSObject, ObservableObject {
         noteV3Reply(b, channel: channel)
         if b[0] == 0x0A || (b[0] == 0x03 && b[1] == 0x2D) || (b[0] == 0x02 && b[1] == 0xB1) {
             log("INFO", "Weather reply [\(channel)] " + ID208Protocol.hex(data))
+        }
+        // Notification-centre switch replies: 03 30 set ack, 02 10 status readback, 06 30 open ANCS.
+        if (b[0] == 0x03 && b[1] == 0x30) || (b[0] == 0x02 && b[1] == 0x10) || (b[0] == 0x06 && b[1] == 0x30) {
+            var note = "Notification switch reply [\(channel)] " + ID208Protocol.hex(data)
+            if b[0] == 0x03 && b[1] == 0x30 && b.count >= 5 {
+                // SET ack: 03 30 notify_switch status err (status 1 = success)
+                note += b[3] == 0x01 ? " (ack: success)" : " (ack: status \(b[3]), err \(b[4]))"
+            }
+            if b[0] == 0x02 && b[1] == 0x10, let st = ID208Protocol.parseNoticeStatus(b) {
+                note += " -> " + ID208Protocol.describeNoticeStatus(st)
+            }
+            log("INFO", note)
         }
 
         // 1. 07 40 ... watch event -> echo exact bytes
@@ -741,6 +776,8 @@ extension WatchBLEManager: CBPeripheralDelegate {
             if c.isNotifying {
                 enqueue(Data(ID208Protocol.getDeviceInfo))
                 enqueue(Data(ID208Protocol.getBattery))
+                // Turn on the watch's ANCS master switch + "Other" app notifications (VeryFit is gone).
+                enableWatchANCS()
                 // Ask for the v3 function table so the log shows which weather/notification features the watch reports.
                 v3Seq &+= 1
                 enqueue(Data(ID208Protocol.v3FuncTable(seq: v3Seq)))

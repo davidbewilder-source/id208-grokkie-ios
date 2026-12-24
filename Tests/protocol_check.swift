@@ -102,4 +102,28 @@ var re = [UInt8](pieces[0])
 for p in pieces.dropFirst() { re += Array([UInt8](p).dropFirst()) }
 if re == wframe { print("PASS v3 split reassembly") } else { print("FAIL v3 split reassembly"); exit(1) }
 checkData("v3 func table query", Data(ID208Protocol.v3FuncTable(seq: 1)), "33 da ad da ad 01 0b 00 1a 00 01 00 0c ac")
+// ANCS / notification-centre switches.
+checkData("notice sub-switches all on", Data(ID208Protocol.noticeSwitchPacket(notifySwitch: ID208Protocol.noticeSetSubSwitches)),
+          "03 30 88 fe ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+checkData("notice master on", Data(ID208Protocol.noticeSwitchPacket(notifySwitch: ID208Protocol.noticeMasterOn)),
+          "03 30 55 fe ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+let ancsSeq = ID208Protocol.enableANCSOtherSequence()
+check("enable ancs other sequence", ancsSeq.map { Data($0) }, [
+ "03 30 88 fe ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+ "03 30 55 fe ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+ "06 30",
+ "02 10"])
+if (ID208Protocol.noticeItem2AllOn & 0x80) != 0 && (ID208Protocol.noticeItem2AllOn & 0x01) != 0 {
+    print("PASS item2 includes Other (bit7) and WhatsApp (bit0)")
+} else { print("FAIL item2 bits"); exit(1) }
+checkData("get notice status", Data(ID208Protocol.getNoticeStatus), "02 10")
+if let st = ID208Protocol.parseNoticeStatus([0x02, 0x10, 0xAA, 0x00, 0x00, 0x55, 0x00]) {
+    let d = ID208Protocol.describeNoticeStatus(st)
+    if d.hasPrefix("master OFF (0xAA), Other OFF, WhatsApp OFF") { print("PASS notice status parse: \(d)") }
+    else { print("FAIL notice status parse: \(d)"); exit(1) }
+} else { print("FAIL notice status parse nil"); exit(1) }
+if let st = ID208Protocol.parseNoticeStatus([0x02, 0x10, 0x55, 0xFE, 0xFF, 0x55]),
+   ID208Protocol.describeNoticeStatus(st).hasPrefix("master ON (0x55), Other ON, WhatsApp ON") {
+    print("PASS notice status on")
+} else { print("FAIL notice status on"); exit(1) }
 print("all protocol checks passed")

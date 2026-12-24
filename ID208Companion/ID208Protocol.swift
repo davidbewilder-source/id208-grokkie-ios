@@ -305,6 +305,66 @@ enum ID208Protocol {
 
     struct DeviceInfo { let deviceId: Int; let firmware: Int; let battery: Int; let paired: Int }
 
+    // MARK: ANCS / notification-centre switches (so iOS notifications from this app reach the watch)
+
+    /// GET 02 10 notification-centre status: reply 02 10 notify_switch item1 item2 call_switch call_delay [item3 ...].
+    static let getNoticeStatus: [UInt8] = [0x02, 0x10]
+
+    /// SET 03 30 notification-centre switch (IDO protocol_set_notice), padded to 20 bytes like VeryFit.
+    /// notify_switch: 0x55 = master on (BLE/ANCS pairing, iOS), 0xAA = master off, 0x88 = set the per-app sub-switches.
+    /// Per-app bits are 1 = on: notify_item1 bit1 SMS, bit2 email, ...; notify_item2 bit0 WhatsApp ... bit7 "Other".
+    static let noticeMasterOn: UInt8 = 0x55
+    static let noticeSetSubSwitches: UInt8 = 0x88
+    /// notify_item2 with every app on, including bit 0 WhatsApp (0x01) and bit 7 "Other" (0x80).
+    static let noticeItem2AllOn: UInt8 = 0xFF
+    static let noticeItem1AllOn: UInt8 = 0xFE   // bit 0 is reserved/invalid
+
+    static func noticeSwitchPacket(notifySwitch: UInt8, item1: UInt8 = noticeItem1AllOn,
+                                   item2: UInt8 = noticeItem2AllOn, callSwitch: UInt8 = 0x00,
+                                   callDelay: UInt8 = 0x00) -> [UInt8] {
+        var b: [UInt8] = [0x03, 0x30, notifySwitch, item1, item2, callSwitch, callDelay]
+        while b.count < 20 { b.append(0) }
+        return b
+    }
+
+    /// CONTROL 06 30: open ANCS (tell the watch to act as the iPhone's ANCS notification consumer).
+    static let openANCS: [UInt8] = [0x06, 0x30]
+
+    /// Everything needed to let iPhone notifications from apps without their own switch (our
+    /// sideloaded app falls under "Other") show on the watch, in send order:
+    /// 1. 03 30 88 FE FF ...  set per-app sub-switches, all on (incl. "Other")
+    /// 2. 03 30 55 FE FF ...  master notification switch on (iOS/ANCS)
+    /// 3. 06 30               open ANCS
+    /// 4. 02 10               read the switches back (logged in Media & Log)
+    static func enableANCSOtherSequence() -> [[UInt8]] {
+        [noticeSwitchPacket(notifySwitch: noticeSetSubSwitches),
+         noticeSwitchPacket(notifySwitch: noticeMasterOn),
+         openANCS,
+         getNoticeStatus]
+    }
+
+    struct NoticeStatus { let notifySwitch: Int; let item1: Int; let item2: Int; let callSwitch: Int }
+
+    /// 02 10 reply (also accepts the unsolicited 03 30 status push the watch sends on connect).
+    static func parseNoticeStatus(_ r: [UInt8]) -> NoticeStatus? {
+        guard r.count >= 5, (r[0] == 0x02 && r[1] == 0x10) || (r[0] == 0x03 && r[1] == 0x30) else { return nil }
+        return NoticeStatus(notifySwitch: Int(r[2]), item1: Int(r[3]), item2: Int(r[4]),
+                            callSwitch: r.count > 5 ? Int(r[5]) : -1)
+    }
+
+    static func describeNoticeStatus(_ s: NoticeStatus) -> String {
+        let master: String
+        switch s.notifySwitch {
+        case 0x55: master = "master ON (0x55)"
+        case 0xAA: master = "master OFF (0xAA)"
+        case 0x88: master = "sub-switches mode (0x88)"
+        default: master = String(format: "master 0x%02X", s.notifySwitch)
+        }
+        let other = (s.item2 & 0x80) != 0 ? "Other ON" : "Other OFF"
+        let wa = (s.item2 & 0x01) != 0 ? "WhatsApp ON" : "WhatsApp OFF"
+        return "\(master), \(other), \(wa) [item1 0x\(String(format: "%02X", s.item1)) item2 0x\(String(format: "%02X", s.item2))]"
+    }
+
     /// 02 01 reply: [2:4] device_id LE, [4] firmware_version, [7] level %, [8] pair (1 = bound)
     static func parseDeviceInfo(_ r: [UInt8]) -> DeviceInfo? {
         guard r.count >= 8, r[0] == 0x02, r[1] == 0x01 else { return nil }

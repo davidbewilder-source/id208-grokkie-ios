@@ -158,6 +158,14 @@ struct WatchTab: View {
                             .font(.footnote).foregroundColor(.secondary)
                         Button("Send test notification") { ble.sendTestNotification() }
                             .buttonStyle(.bordered)
+                        Button("Enable Watch ANCS (Other)") { ble.enableWatchANCS(manual: true) }
+                            .buttonStyle(.bordered)
+                            .disabled(!ble.isConnected)
+                        Text("Turns on the watch's notification master switch and the \"Other\" app switch (where Grokkie Watch notifications land) and opens ANCS. This runs automatically every time the watch connects; tap it to resend. The watch's replies show in Media & Log.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if !ble.ancsStatus.isEmpty {
+                            Text(ble.ancsStatus).font(.footnote).foregroundColor(.secondary)
+                        }
                     }
 
                     Card(title: "Send to Watch") {
