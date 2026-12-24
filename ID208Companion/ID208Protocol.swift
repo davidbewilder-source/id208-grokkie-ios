@@ -20,7 +20,7 @@ enum ID208Protocol {
     /// Legacy chunked MSG 05 03 [total] [serial 1-based] + 16-byte payload, zero padded.
     /// Payload: type, textLen, phoneLen, titleLen, phone, title, text.
     static func legacyMessageChunks(title: String, text: String, msgType: UInt8 = 1, phone: String = "") -> [Data] {
-        let tb = Array(clipChars(title, 100).utf8)
+        let tb = Array(clipChars(title, 200).utf8)
         let pb = Array(clipChars(phone, 20).utf8)
         let xb = Array(clipChars(text, 100).utf8)
         var payload: [UInt8] = [msgType, lenByte(xb.count), lenByte(pb.count), lenByte(tb.count)]
@@ -167,6 +167,130 @@ enum ID208Protocol {
         b += name
         while b.count < 20 { b.append(0) }
         return Data(b)
+    }
+
+    // MARK: full-length watch messages (one multi-line alert, no 20-char paging)
+
+    /// Longest message text sent in one legacy 05 03 alert. The SDK allows up to 250 bytes of
+    /// content / 64 bytes of contact; 200 keeps normal Grokkie replies in a single alert.
+    static let watchMessageMaxChars = 200
+
+    /// One legacy 05 03 message carrying the whole text (split by the protocol itself into
+    /// 16-byte chunks inside the same message: total/serial), sender "Grokkie".
+    static func watchMessageChunks(_ message: String) -> [Data] {
+        let clean = message.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        guard !clean.isEmpty else { return [] }
+        return legacyMessageChunks(title: clipChars(clean, watchMessageMaxChars), text: "", msgType: 8, phone: watchSender)
+    }
+
+    // MARK: v3 framing
+
+    static func crc16CCITT(_ data: [UInt8]) -> UInt16 {
+        var crc: UInt16 = 0xFFFF
+        for b in data {
+            crc ^= UInt16(b) << 8
+            for _ in 0..<8 {
+                crc = (crc & 0x8000) != 0 ? (crc << 1) ^ 0x1021 : (crc << 1)
+            }
+        }
+        return crc
+    }
+
+    /// 33 DA AD DA AD 01 lenLE cmdLE seqLE payload crcLE ; len = total frame - 3.
+    static func buildV3(cmd: UInt16, seq: UInt16, payload: [UInt8] = []) -> [UInt8] {
+        var body: [UInt8] = [0xDA, 0xAD, 0xDA, 0xAD, 0x01]
+        let total = 12 + payload.count + 2
+        let len = total - 3
+        body += [UInt8(len & 0xFF), UInt8(len >> 8)]
+        body += [UInt8(cmd & 0xFF), UInt8(cmd >> 8)]
+        body += [UInt8(seq & 0xFF), UInt8(seq >> 8)]
+        body += payload
+        let crc = crc16CCITT(body)
+        return [0x33] + body + [UInt8(crc & 0xFF), UInt8(crc >> 8)]
+    }
+
+    /// Split a long v3 frame for writes of at most maxLen bytes. Continuation pieces start with 0x33.
+    static func splitV3Frame(_ frame: [UInt8], maxLen: Int) -> [Data] {
+        let m = max(4, maxLen)
+        if frame.count <= m { return [Data(frame)] }
+        var out: [Data] = [Data(frame.prefix(m))]
+        var off = m
+        let chunk = max(1, m - 1)
+        while off < frame.count {
+            let end = min(frame.count, off + chunk)
+            out.append(Data([0x33] + Array(frame[off..<end])))
+            off = end
+        }
+        return out
+    }
+
+    static func isV3(_ b: [UInt8]) -> Bool {
+        b.count >= 6 && b[0] == 0x33 && b[1] == 0xDA && b[2] == 0xAD && b[3] == 0xDA && b[4] == 0xAD
+    }
+
+    /// v3 cmd 0x1A: function table query.
+    static func v3FuncTable(seq: UInt16) -> [UInt8] { buildV3(cmd: 0x001A, seq: seq) }
+
+    // MARK: v3 weather (cmd 0x003A) — Gadgetbridge VeryFitProtocol.weather layout
+
+    static let weatherV3CityMaxBytes = 29
+
+    /// V3 weather temperature byte: degrees C + 100 (so negatives fit).
+    static func weatherV3TempByte(_ t: Int) -> UInt8 {
+        UInt8(max(-100, min(155, t)) + 100)
+    }
+
+    static func weatherV3Body(city: String, type: Int, current: Int, max maxT: Int, min minT: Int,
+                              future: [WeatherDay], date: Date = Date(), calendar: Calendar = Calendar.current) -> [UInt8] {
+        let name = Array(clipUTF8(city, weatherV3CityMaxBytes).utf8.prefix(weatherV3CityMaxBytes))
+        var body = [UInt8](repeating: 0, count: 201 + name.count)
+        let c = calendar.dateComponents([.month, .day, .hour, .minute, .second, .weekday], from: date)
+        let wd = c.weekday ?? 1 // Apple: 1 = Sunday
+        body[0] = 0x03
+        body[1] = UInt8(c.month ?? 1)
+        body[2] = UInt8(c.day ?? 1)
+        body[3] = UInt8(c.hour ?? 0)
+        body[4] = UInt8(c.minute ?? 0)
+        body[5] = UInt8(c.second ?? 0)
+        body[6] = UInt8(wd == 1 ? 7 : wd - 1)
+        body[7] = UInt8(truncatingIfNeeded: Swift.max(0, type))
+        body[8] = weatherV3TempByte(current)
+        body[9] = weatherV3TempByte(maxT)
+        body[10] = weatherV3TempByte(minT)
+        body[18] = 0x01   // sun-time entries
+        body[19] = 0x30   // hourly entries (48)
+        body[20] = 0x07   // day entries
+        body[21] = UInt8(name.count)
+        body[22] = 0x01
+        let sun: [UInt8] = [6, 0, 18, 0]
+        for i in 0..<4 { body[32 + i] = sun[i] }
+        for i in 0..<Swift.min(5, future.count) {
+            let f = future[i]
+            body[180 + i * 3] = UInt8(truncatingIfNeeded: Swift.max(0, f.type))
+            body[181 + i * 3] = weatherV3TempByte(f.maxTemp)
+            body[182 + i * 3] = weatherV3TempByte(f.minTemp)
+        }
+        // Vendor copy of the tail inside the (unfilled) hourly run.
+        body[112] = body[15]
+        body[113] = body[16]
+        body[114] = 0x01
+        for i in 0..<4 { body[115 + i] = sun[i] }
+        for i in 0..<Swift.min(5, future.count) {
+            let f = future[i]
+            body[119 + i * 3] = UInt8(truncatingIfNeeded: Swift.max(0, f.type))
+            body[120 + i * 3] = weatherV3TempByte(f.maxTemp)
+            body[121 + i * 3] = weatherV3TempByte(f.minTemp)
+        }
+        body[150] = UInt8(name.count)
+        for i in 0..<name.count { body[151 + i] = name[i] }
+        for i in 0..<name.count { body[201 + i] = name[i] }
+        return body
+    }
+
+    static func weatherV3Frame(city: String, type: Int, current: Int, max maxT: Int, min minT: Int,
+                               future: [WeatherDay], seq: UInt16, date: Date = Date()) -> [UInt8] {
+        buildV3(cmd: 0x003A, seq: seq, payload: weatherV3Body(city: city, type: type, current: current,
+                                                              max: maxT, min: minT, future: future, date: date))
     }
 
     // MARK: replies

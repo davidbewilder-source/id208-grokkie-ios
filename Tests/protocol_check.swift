@@ -54,6 +54,52 @@ checkData("weather city clip", ID208Protocol.weatherCityPacket("ABCDEFGHIJKLMNOP
           "0a 02 10 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 00")
 checkData("weather negative temps", ID208Protocol.weatherForecastPacket(
     todayType: 4, current: 99, max: 99, min: 99,
-    future: [.init(type: 4, maxTemp: 99, minTemp: -8), .init(type: 1, maxTemp: 99, minTemp: 13)]),
+    future: [.init(type: 2, maxTemp: 99, minTemp: -8), .init(type: 1, maxTemp: 99, minTemp: 13)]),
     "0a 01 04 63 63 63 00 00 00 04 63 f8 01 63 0d 00 00 00")
+// Full reply in ONE legacy 05 03 message: 4 chunks of the same message (total 04, serial 1..4), sender Grokkie.
+let fullReply = "Hey Kohl, Grokkie here. What can I do for you?"
+check("full message one alert", ID208Protocol.watchMessageChunks(fullReply), [
+ "05 03 04 01 08 00 07 2e 47 72 6f 6b 6b 69 65 48 65 79 20 4b",
+ "05 03 04 02 6f 68 6c 2c 20 47 72 6f 6b 6b 69 65 20 68 65 72",
+ "05 03 04 03 65 2e 20 57 68 61 74 20 63 61 6e 20 49 20 64 6f",
+ "05 03 04 04 20 66 6f 72 20 79 6f 75 3f 00 00 00 00 00 00 00"])
+let longMsg = String(repeating: "abcde ", count: 50) // 300 chars -> clipped to 200
+let longChunks = ID208Protocol.watchMessageChunks(longMsg)
+if longChunks.count > 1 && longChunks.allSatisfy({ $0.count == 20 }) && longChunks[0][2] == UInt8(longChunks.count) {
+    print("PASS long message chunked within one alert (\(longChunks.count) chunks)")
+} else { print("FAIL long message chunks"); exit(1) }
+
+// V3 weather frame (cmd 0x003A), fixed time 2026-12-24 14:30:00 UTC (Thursday).
+var utc = Calendar(identifier: .gregorian)
+utc.timeZone = TimeZone(identifier: "UTC")!
+var dc = DateComponents(); dc.year = 2026; dc.month = 12; dc.day = 24; dc.hour = 14; dc.minute = 30; dc.second = 0
+let fixed = utc.date(from: dc)!
+let wbody = ID208Protocol.weatherV3Body(city: "A99 +0 P-464", type: 2, current: 99, max: 99, min: 99,
+    future: [.init(type: 2, maxTemp: 99, minTemp: 0), .init(type: 2, maxTemp: 99, minTemp: 0), .init(type: 2, maxTemp: 99, minTemp: -8)],
+    date: fixed, calendar: utc)
+let wframe = ID208Protocol.buildV3(cmd: 0x003A, seq: 1, payload: wbody)
+let wantWeather = "33 da ad da ad 01 e0 00 3a 00 01 00 03 0c 18 0e 1e 00 04 02 c7 c7 c7 00 00 00 00 00 00 00 01 30 07 0c 01 00 00 00 00 00 00 00 00 00 06 00 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 06 00 12 00 02 c7 64 02 c7 64 02 c7 5c 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0c 41 39 39 20 2b 30 20 50 2d 34 36 34 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 c7 64 02 c7 64 02 c7 5c 00 00 00 00 00 00 00 00 00 00 00 00 41 39 39 20 2b 30 20 50 2d 34 36 34 83 00"
+checkData("v3 weather frame", Data(wframe), wantWeather)
+if wbody.count == 213 && wframe.count == 227 { print("PASS v3 weather sizes") } else { print("FAIL v3 weather sizes \(wbody.count) \(wframe.count)"); exit(1) }
+let pieces = ID208Protocol.splitV3Frame(wframe, maxLen: 20)
+let wantPieces = [
+ "33 da ad da ad 01 e0 00 3a 00 01 00 03 0c 18 0e 1e 00 04 02",
+ "33 c7 c7 c7 00 00 00 00 00 00 00 01 30 07 0c 01 00 00 00 00",
+ "33 00 00 00 00 00 06 00 12 00 00 00 00 00 00 00 00 00 00 00",
+ "33 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+ "33 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+ "33 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+ "33 00 00 00 00 00 00 00 00 00 00 00 01 06 00 12 00 02 c7 64",
+ "33 02 c7 64 02 c7 5c 00 00 00 00 00 00 00 00 00 00 00 00 00",
+ "33 00 00 00 00 00 00 00 00 00 0c 41 39 39 20 2b 30 20 50 2d",
+ "33 34 36 34 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+ "33 00 02 c7 64 02 c7 64 02 c7 5c 00 00 00 00 00 00 00 00 00",
+ "33 00 00 00 41 39 39 20 2b 30 20 50 2d 34 36 34 83 00"
+]
+check("v3 split 20", pieces, wantPieces)
+// Reassembly check: strip continuation markers and compare with the frame.
+var re = [UInt8](pieces[0])
+for p in pieces.dropFirst() { re += Array([UInt8](p).dropFirst()) }
+if re == wframe { print("PASS v3 split reassembly") } else { print("FAIL v3 split reassembly"); exit(1) }
+checkData("v3 func table query", Data(ID208Protocol.v3FuncTable(seq: 1)), "33 da ad da ad 01 0b 00 1a 00 01 00 0c ac")
 print("all protocol checks passed")

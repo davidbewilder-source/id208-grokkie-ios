@@ -78,6 +78,9 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     // bind helper
     private var bindPending = false
+    private var v3Seq: UInt16 = 0
+    private var v3RxBuffer: [UInt8] = []
+    private var v3RxExpected = 0
 
     private override init() {
         super.init()
@@ -217,38 +220,14 @@ final class WatchBLEManager: NSObject, ObservableObject {
         pumpTx()
     }
 
-    /// Pages waiting to go to the watch, shown one legacy notification at a time.
-    private var pageQueue: [String] = []
-    private var pagePumpRunning = false
-    /// Seconds each page stays on the watch before the next page replaces it.
-    static let pageDwellSeconds: Double = 5
-
-    /// Show a message on the watch. Long messages are split into numbered pages of <= 20 characters
-    /// (the legacy notification title limit) and shown one after another.
+    /// Show a message on the watch as ONE notification. The full text (up to 200 characters) is sent
+    /// in a single legacy 05 03 message, which the protocol carries across several 16-byte chunks,
+    /// so the watch shows it as one multi-line alert instead of 20-character pages.
     func sendText(_ message: String) {
-        let pages = ID208Protocol.watchPages(message)
-        guard !pages.isEmpty else { return }
-        log("INFO", "Pushing to watch: \(message) (\(pages.count) page(s))")
-        pageQueue.append(contentsOf: pages)
-        pumpPages()
-    }
-
-    private func pumpPages() {
-        guard !pagePumpRunning else { return }
-        pagePumpRunning = true
-        Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            while !self.pageQueue.isEmpty {
-                let page = self.pageQueue.removeFirst()
-                let chunks = ID208Protocol.watchTextChunks(page)
-                self.log("INFO", "Watch page: \(page) (\(chunks.count) chunk(s))")
-                self.enqueue(chunks)
-                if !self.pageQueue.isEmpty {
-                    try? await Task.sleep(nanoseconds: UInt64(Self.pageDwellSeconds * 1_000_000_000))
-                }
-            }
-            self.pagePumpRunning = false
-        }
+        let chunks = ID208Protocol.watchMessageChunks(message)
+        guard !chunks.isEmpty else { return }
+        log("INFO", "Pushing to watch (one alert, \(chunks.count) chunk(s)): \(message)")
+        enqueue(chunks)
     }
 
     private func pumpTx() {
@@ -296,16 +275,26 @@ final class WatchBLEManager: NSObject, ObservableObject {
                         self.pnlWeatherBusy = false
                         return
                     }
+                    let days = (w.future ?? []).map {
+                        ID208Protocol.WeatherDay(type: $0.weather_code ?? 0, maxTemp: $0.max_temp ?? 0, minTemp: $0.min_temp ?? 0)
+                    }
+                    // Weather push switch on (03 2D AA).
+                    self.enqueue(Data(ID208Protocol.weatherSwitchOn))
+                    // V3 weather (framed cmd 0x003A): the format newer IDO firmware such as the ID208 Plus uses.
+                    self.v3Seq &+= 1
+                    let frame = ID208Protocol.weatherV3Frame(
+                        city: w.city, type: w.weather_code, current: w.current_temp, max: w.max_temp, min: w.min_temp,
+                        future: days, seq: self.v3Seq)
+                    let maxLen = self.peripheral?.maximumWriteValueLength(for: .withResponse) ?? 20
+                    let pieces = ID208Protocol.splitV3Frame(frame, maxLen: maxLen)
+                    self.log("INFO", "Weather V3 frame \(frame.count) bytes -> \(pieces.count) write(s), max write \(maxLen)")
+                    self.enqueue(pieces)
+                    // Legacy weather (0A 01 data + 0A 02 city), kept for older firmware; ignored if unsupported.
                     let forecast = ID208Protocol.weatherForecastPacket(
                         todayType: w.weather_code, current: w.current_temp, max: w.max_temp, min: w.min_temp,
-                        humidity: w.humidity ?? 0, uv: w.uv ?? 0, aqi: w.aqi ?? 0,
-                        future: (w.future ?? []).map {
-                            ID208Protocol.WeatherDay(type: $0.weather_code ?? 0, maxTemp: $0.max_temp ?? 0, minTemp: $0.min_temp ?? 0)
-                        })
-                    let city = ID208Protocol.weatherCityPacket(w.city)
-                    self.enqueue(Data(ID208Protocol.weatherSwitchOn))
+                        humidity: w.humidity ?? 0, uv: w.uv ?? 0, aqi: w.aqi ?? 0, future: days)
                     self.enqueue(forecast)
-                    self.enqueue(city)
+                    self.enqueue(ID208Protocol.weatherCityPacket(w.city))
                     let f = DateFormatter()
                     f.dateFormat = "h:mm a"
                     self.pnlWeatherStatus = "Sent \(f.string(from: Date())): " + w.summary
@@ -340,10 +329,42 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     // MARK: incoming frames
 
+    /// Reassemble v3 replies (continuations start with 0x33) and log weather (0x3A) and function-table (0x1A) answers.
+    private func noteV3Reply(_ b: [UInt8], channel: String) {
+        var frame: [UInt8]? = nil
+        if ID208Protocol.isV3(b) {
+            let expected = b.count >= 8 ? (Int(b[6]) | (Int(b[7]) << 8)) + 3 : b.count
+            if b.count >= expected {
+                frame = Array(b.prefix(expected))
+                v3RxBuffer = []
+            } else {
+                v3RxBuffer = b
+                v3RxExpected = expected
+            }
+        } else if !v3RxBuffer.isEmpty && b.first == 0x33 {
+            v3RxBuffer += b.dropFirst()
+            if v3RxBuffer.count >= v3RxExpected {
+                frame = Array(v3RxBuffer.prefix(v3RxExpected))
+                v3RxBuffer = []
+            }
+        }
+        guard let f = frame, f.count >= 10 else { return }
+        let cmd = Int(f[8]) | (Int(f[9]) << 8)
+        if cmd == 0x003A {
+            log("INFO", "Weather V3 (33 3A) reply [\(channel)] " + ID208Protocol.hex(f))
+        } else if cmd == 0x001A {
+            log("INFO", "Function table (33 1A) reply [\(channel)] " + ID208Protocol.hex(f))
+        }
+    }
+
     private func handle(_ data: Data, channel: String) {
         let b = [UInt8](data)
         log("RX", "[\(channel)] " + ID208Protocol.hex(data))
         guard b.count >= 2 else { return }
+        noteV3Reply(b, channel: channel)
+        if b[0] == 0x0A || (b[0] == 0x03 && b[1] == 0x2D) || (b[0] == 0x02 && b[1] == 0xB1) {
+            log("INFO", "Weather reply [\(channel)] " + ID208Protocol.hex(data))
+        }
 
         // 1. 07 40 ... watch event -> echo exact bytes
         if b[0] == 0x07 && b[1] == 0x40 {
@@ -635,6 +656,9 @@ extension WatchBLEManager: CBPeripheralDelegate {
             if c.isNotifying {
                 enqueue(Data(ID208Protocol.getDeviceInfo))
                 enqueue(Data(ID208Protocol.getBattery))
+                // Ask for the v3 function table so the log shows which weather/notification features the watch reports.
+                v3Seq &+= 1
+                enqueue(Data(ID208Protocol.v3FuncTable(seq: v3Seq)))
                 // Bot P&L -> Weather screen: sync shortly after connect, then every 5 minutes.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.syncPnLWeather() }
                 startPnLWeatherTimer()
