@@ -6,6 +6,16 @@ struct VoiceResponse: Decodable {
     var action: String?
     var reply: String?
     var error: String?
+    /// True when the server gave up waiting for Grokkie and returned the "Asking Grokkie..." placeholder.
+    var pending: Bool?
+    var request_id: String?
+}
+
+struct ReplyPollResponse: Decodable {
+    var ok: Bool?
+    var ready: Bool?
+    var reply: String?
+    var known: Bool?
 }
 
 struct WorkNote: Identifiable, Codable, Equatable {
@@ -181,6 +191,31 @@ final class WatchAPI {
             return r
         }
         return try JSONDecoder().decode(VoiceResponse.self, from: data)
+    }
+
+    /// GET /voice/reply/<request_id>: {"ok":true,"ready":bool,"reply":string|null,"known":bool}
+    func pollReply(_ requestId: String) async throws -> ReplyPollResponse {
+        let enc = requestId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? requestId
+        let data = try await withFallback(["/voice/reply/" + enc, "/api/voice/reply/" + enc]) { p in
+            var r = URLRequest(url: try self.url(p))
+            r.httpMethod = "GET"
+            r.timeoutInterval = 15
+            return r
+        }
+        return try JSONDecoder().decode(ReplyPollResponse.self, from: data)
+    }
+
+    /// Poll every interval seconds until Grokkie's reply is ready or maxSeconds elapsed.
+    func waitForReply(_ requestId: String, maxSeconds: Double = 120, interval: Double = 2.5) async -> String? {
+        let deadline = Date().addingTimeInterval(maxSeconds)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            if let r = try? await pollReply(requestId), r.ready == true,
+               let reply = r.reply, !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return reply
+            }
+        }
+        return nil
     }
 
     // MARK: notes

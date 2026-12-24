@@ -217,10 +217,38 @@ final class WatchBLEManager: NSObject, ObservableObject {
         pumpTx()
     }
 
+    /// Pages waiting to go to the watch, shown one legacy notification at a time.
+    private var pageQueue: [String] = []
+    private var pagePumpRunning = false
+    /// Seconds each page stays on the watch before the next page replaces it.
+    static let pageDwellSeconds: Double = 5
+
+    /// Show a message on the watch. Long messages are split into numbered pages of <= 20 characters
+    /// (the legacy notification title limit) and shown one after another.
     func sendText(_ message: String) {
-        let chunks = ID208Protocol.watchTextChunks(message)
-        log("INFO", "Pushing to watch: \(message) (\(chunks.count) chunk(s))")
-        enqueue(chunks)
+        let pages = ID208Protocol.watchPages(message)
+        guard !pages.isEmpty else { return }
+        log("INFO", "Pushing to watch: \(message) (\(pages.count) page(s))")
+        pageQueue.append(contentsOf: pages)
+        pumpPages()
+    }
+
+    private func pumpPages() {
+        guard !pagePumpRunning else { return }
+        pagePumpRunning = true
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            while !self.pageQueue.isEmpty {
+                let page = self.pageQueue.removeFirst()
+                let chunks = ID208Protocol.watchTextChunks(page)
+                self.log("INFO", "Watch page: \(page) (\(chunks.count) chunk(s))")
+                self.enqueue(chunks)
+                if !self.pageQueue.isEmpty {
+                    try? await Task.sleep(nanoseconds: UInt64(Self.pageDwellSeconds * 1_000_000_000))
+                }
+            }
+            self.pagePumpRunning = false
+        }
     }
 
     private func pumpTx() {
@@ -357,8 +385,24 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 entry.action = res.action ?? ""
                 entry.reply = res.reply ?? ""
                 entry.status = (res.ok ?? false) ? "ok" : ("server: " + (res.error ?? "not ok"))
-                let reply = (res.reply?.isEmpty == false ? res.reply! : (res.transcript ?? ""))
-                if !reply.isEmpty {
+                var reply = (res.reply?.isEmpty == false ? res.reply! : (res.transcript ?? ""))
+                if res.pending == true, let rid = res.request_id, !rid.isEmpty {
+                    // Server returned the "Asking Grokkie..." placeholder: keep polling for the real answer.
+                    await MainActor.run {
+                        self.log("INFO", "Grokkie reply pending (\(rid)); polling /voice/reply")
+                        self.lastVoiceStatus = "Asking Grokkie... waiting for the answer"
+                    }
+                    await MainActor.run { self.sendText("Asking Grokkie...") }
+                    if let late = await WatchAPI.shared.waitForReply(rid, maxSeconds: 120, interval: 2.5) {
+                        reply = late
+                        entry.reply = late
+                        entry.status = "ok (late reply)"
+                        await MainActor.run { self.sendText(late) }
+                    } else {
+                        entry.status = "Grokkie did not answer within 120 s"
+                        await MainActor.run { self.sendText("Grokkie did not answer yet") }
+                    }
+                } else if !reply.isEmpty {
                     await MainActor.run { self.sendText(reply) }
                 } else {
                     await MainActor.run { self.sendText("No reply") }

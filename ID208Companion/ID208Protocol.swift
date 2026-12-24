@@ -44,8 +44,47 @@ enum ID208Protocol {
 
     /// The ID208 Plus shows "ido test" when legacy `text` is non-empty, so the whole
     /// message goes in `title` with `text` empty, type 8 (WhatsApp icon).
+    /// The legacy layout (Gadgetbridge ID115) caps each field at 20 characters, and the phone/contact
+    /// field was left empty, so the watch labelled the sender "unknown". Send "Grokkie" as the contact.
+    static let watchSender = "Grokkie"
+    /// Max characters of message text per legacy notification (title field limit).
+    static let watchPageChars = 20
+
     static func watchTextChunks(_ message: String) -> [Data] {
-        legacyMessageChunks(title: message, text: "", msgType: 8)
+        legacyMessageChunks(title: message, text: "", msgType: 8, phone: watchSender)
+    }
+
+    /// Split a long reply into readable pages of at most watchPageChars characters, breaking at
+    /// spaces where possible. Multi-page replies get a "1/3 " style prefix so the pages can be followed.
+    static func watchPages(_ message: String, limit: Int = watchPageChars) -> [String] {
+        let clean = message.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        if clean.isEmpty { return [] }
+        if clean.count <= limit { return [clean] }
+        // Reserve room for the page prefix ("1/2 " .. "10/10 ").
+        let body = max(6, limit - 6)
+        var pages: [String] = []
+        var words = clean.split(separator: " ").map(String.init)
+        var cur = ""
+        while !words.isEmpty {
+            var w = words.removeFirst()
+            while w.count > body {
+                if !cur.isEmpty { pages.append(cur); cur = "" }
+                pages.append(String(w.prefix(body)))
+                w = String(w.dropFirst(body))
+            }
+            if w.isEmpty { continue }
+            if cur.isEmpty {
+                cur = w
+            } else if cur.count + 1 + w.count <= body {
+                cur += " " + w
+            } else {
+                pages.append(cur)
+                cur = w
+            }
+        }
+        if !cur.isEmpty { pages.append(cur) }
+        if pages.count <= 1 { return pages }
+        return pages.enumerated().map { "\($0.offset + 1)/\(pages.count) " + $0.element }
     }
 
     /// Python str slicing counts characters (code points).
