@@ -149,7 +149,7 @@ enum ID208Protocol {
     static func weatherForecastPacket(todayType: Int, current: Int, max: Int, min: Int,
                                       humidity: Int = 0, uv: Int = 0, aqi: Int = 0,
                                       future: [WeatherDay]) -> Data {
-        var b: [UInt8] = [0x0A, 0x01, UInt8(truncatingIfNeeded: max(0, todayType)),
+        var b: [UInt8] = [0x0A, 0x01, UInt8(truncatingIfNeeded: Swift.max(0, todayType)),
                           weatherTempByte(current), weatherTempByte(max), weatherTempByte(min),
                           UInt8(clamping: humidity), UInt8(clamping: uv), UInt8(clamping: aqi)]
         for i in 0..<3 {
