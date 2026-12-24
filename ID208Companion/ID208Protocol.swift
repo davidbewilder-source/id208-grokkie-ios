@@ -118,6 +118,57 @@ enum ID208Protocol {
 
     static func hex(_ b: [UInt8]) -> String { hex(Data(b)) }
 
+    // MARK: weather (IDO legacy weather protocol, command 0x0A)
+
+    /// SET 03 2D weather push switch: AA = on, 55 = off (VeryFit capture; the stock setup sends off).
+    static let weatherSwitchOn: [UInt8]  = [0x03, 0x2D, 0xAA, 0x00, 0x00, 0x00]
+    static let weatherSwitchOff: [UInt8] = [0x03, 0x2D, 0x55, 0x00, 0x00, 0x00]
+    /// City name: max 16 bytes (17-byte field including the terminating zero).
+    static let weatherCityMaxBytes = 16
+
+    /// VeryFit/IDO weather icon codes.
+    static let weatherSunny: UInt8 = 1
+    static let weatherCloudy: UInt8 = 2
+    static let weatherRain: UInt8 = 4
+
+    /// Temperature byte: sent as plain degrees C (VeryFit capture "0A 01 02 08 09 07 ..." = 8/9/7 C).
+    /// Negative values go out as two's-complement int8. Clamped to -100...155.
+    static func weatherTempByte(_ t: Int) -> UInt8 {
+        let c = max(-100, min(155, t))
+        return UInt8(bitPattern: Int8(truncatingIfNeeded: c))
+    }
+
+    struct WeatherDay: Equatable {
+        var type: Int
+        var maxTemp: Int
+        var minTemp: Int
+        init(type: Int, maxTemp: Int, minTemp: Int) { self.type = type; self.maxTemp = maxTemp; self.minTemp = minTemp }
+    }
+
+    /// 0A 01 today_type cur max min humidity uv aqi  [3 x (type max min)]  = 18 bytes.
+    static func weatherForecastPacket(todayType: Int, current: Int, max: Int, min: Int,
+                                      humidity: Int = 0, uv: Int = 0, aqi: Int = 0,
+                                      future: [WeatherDay]) -> Data {
+        var b: [UInt8] = [0x0A, 0x01, UInt8(truncatingIfNeeded: max(0, todayType)),
+                          weatherTempByte(current), weatherTempByte(max), weatherTempByte(min),
+                          UInt8(clamping: humidity), UInt8(clamping: uv), UInt8(clamping: aqi)]
+        for i in 0..<3 {
+            let d = i < future.count ? future[i] : WeatherDay(type: 0, maxTemp: 0, minTemp: 0)
+            b += [UInt8(truncatingIfNeeded: Swift.max(0, d.type)), weatherTempByte(d.maxTemp), weatherTempByte(d.minTemp)]
+        }
+        return Data(b)
+    }
+
+    /// 0A 02 len name[17 zero-padded] = 20 bytes.
+    static func weatherCityPacket(_ city: String) -> Data {
+        var name = Array(clipUTF8(city, weatherCityMaxBytes).utf8)
+        if name.count > weatherCityMaxBytes { name = Array(name.prefix(weatherCityMaxBytes)) }
+        var b: [UInt8] = [0x0A, 0x02, UInt8(name.count)]
+        b += name
+        while b.count < 20 { b.append(0) }
+        return Data(b)
+    }
+
     // MARK: replies
 
     struct Battery { let level: Int; let voltageMV: Int; let status: Int }

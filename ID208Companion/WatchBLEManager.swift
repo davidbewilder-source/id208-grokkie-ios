@@ -266,6 +266,78 @@ final class WatchBLEManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: bot P&L -> watch Weather screen
+
+    @Published private(set) var pnlWeatherStatus = ""
+    @Published private(set) var pnlWeatherBusy = false
+    /// Minutes between automatic Weather-screen P&L refreshes while the watch is connected.
+    static let pnlWeatherIntervalMinutes: Double = 5
+    private var pnlWeatherTimer: Timer?
+    private var pnlWeatherInFlight = false
+
+    /// Fetch live bot P&L from KOHLSPC and write it to the watch's Weather screen:
+    /// weather switch on (03 2D AA), forecast/today data (0A 01), city label (0A 02).
+    func syncPnLWeather(manual: Bool = false, refresh: Bool = false) {
+        guard isConnected, writeChar != nil else {
+            if manual { pnlWeatherStatus = "Watch not connected" }
+            return
+        }
+        guard !pnlWeatherInFlight else { return }
+        pnlWeatherInFlight = true
+        pnlWeatherBusy = true
+        if manual { pnlWeatherStatus = "Fetching bot P&L..." }
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let w = try await WatchAPI.shared.fetchPnLWeather(refresh: refresh || manual)
+                await MainActor.run {
+                    guard self.isConnected else {
+                        self.pnlWeatherInFlight = false
+                        self.pnlWeatherBusy = false
+                        return
+                    }
+                    let forecast = ID208Protocol.weatherForecastPacket(
+                        todayType: w.weather_code, current: w.current_temp, max: w.max_temp, min: w.min_temp,
+                        humidity: w.humidity ?? 0, uv: w.uv ?? 0, aqi: w.aqi ?? 0,
+                        future: (w.future ?? []).map {
+                            ID208Protocol.WeatherDay(type: $0.weather_code ?? 0, maxTemp: $0.max_temp ?? 0, minTemp: $0.min_temp ?? 0)
+                        })
+                    let city = ID208Protocol.weatherCityPacket(w.city)
+                    self.enqueue(Data(ID208Protocol.weatherSwitchOn))
+                    self.enqueue(forecast)
+                    self.enqueue(city)
+                    let f = DateFormatter()
+                    f.dateFormat = "h:mm a"
+                    self.pnlWeatherStatus = "Sent \(f.string(from: Date())): " + w.summary
+                    self.log("INFO", "Weather P&L sync\(manual ? " (manual)" : ""): \(w.summary)")
+                    self.pnlWeatherInFlight = false
+                    self.pnlWeatherBusy = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.pnlWeatherStatus = "P&L sync failed: \(error.localizedDescription)"
+                    self.log("ERR", "Weather P&L sync failed: \(error.localizedDescription)")
+                    self.pnlWeatherInFlight = false
+                    self.pnlWeatherBusy = false
+                }
+            }
+        }
+    }
+
+    private func startPnLWeatherTimer() {
+        pnlWeatherTimer?.invalidate()
+        let t = Timer(timeInterval: Self.pnlWeatherIntervalMinutes * 60, repeats: true) { [weak self] _ in
+            self?.syncPnLWeather()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        pnlWeatherTimer = t
+    }
+
+    private func stopPnLWeatherTimer() {
+        pnlWeatherTimer?.invalidate()
+        pnlWeatherTimer = nil
+    }
+
     // MARK: incoming frames
 
     private func handle(_ data: Data, channel: String) {
@@ -517,6 +589,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         isConnected = false
         backgroundReady = false
+        stopPnLWeatherTimer()
         writeChar = nil
         notifyChar = nil
         streaming = false
@@ -562,6 +635,9 @@ extension WatchBLEManager: CBPeripheralDelegate {
             if c.isNotifying {
                 enqueue(Data(ID208Protocol.getDeviceInfo))
                 enqueue(Data(ID208Protocol.getBattery))
+                // Bot P&L -> Weather screen: sync shortly after connect, then every 5 minutes.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.syncPnLWeather() }
+                startPnLWeatherTimer()
             }
             refreshState()
         }

@@ -34,4 +34,26 @@ checkPages("reply", ID208Protocol.watchPages("Hey Kohl, Grokkie here. What can I
            ["1/4 Hey Kohl,", "2/4 Grokkie here.", "3/4 What can I do", "4/4 for you?"])
 let many = ID208Protocol.watchPages("Bots: APEX paper: 1595 trades, PnL -2046.83 | Sniper running: monkey,grad,fade,pool_monkey, 0 open | 2x running: 140-225, 4.82u")
 if many.allSatisfy({ $0.count <= 20 }) { print("PASS page length <= 20 (\(many.count) pages)") } else { print("FAIL page too long: \(many)"); exit(1) }
+func checkData(_ name: String, _ got: Data, _ want: String) {
+    let g = ID208Protocol.hex(got).lowercased()
+    if g == want { print("PASS \(name)") } else { print("FAIL \(name)\n got: \(g)\n want: \(want)"); exit(1) }
+}
+// VeryFit capture set_push_weather_on.txt: city "London"
+checkData("weather city London", ID208Protocol.weatherCityPacket("London"),
+          "0a 02 06 4c 6f 6e 64 6f 6e 00 00 00 00 00 00 00 00 00 00 00")
+// VeryFit capture: 0A 01 02 08 09 07 5B 00 00 02 0E 08 02 10 09 02 0F 09
+checkData("weather forecast capture", ID208Protocol.weatherForecastPacket(
+    todayType: 2, current: 8, max: 9, min: 7, humidity: 0x5B,
+    future: [.init(type: 2, maxTemp: 14, minTemp: 8), .init(type: 2, maxTemp: 16, minTemp: 9), .init(type: 2, maxTemp: 15, minTemp: 9)]),
+    "0a 01 02 08 09 07 5b 00 00 02 0e 08 02 10 09 02 0f 09")
+checkData("weather switch on", Data(ID208Protocol.weatherSwitchOn), "03 2d aa 00 00 00")
+// Bot P&L label is clipped to 16 bytes; negative temps are two's complement.
+checkData("weather city pnl", ID208Protocol.weatherCityPacket("A99 +0 P-427"),
+          "0a 02 0c 41 39 39 20 2b 30 20 50 2d 34 32 37 00 00 00 00 00")
+checkData("weather city clip", ID208Protocol.weatherCityPacket("ABCDEFGHIJKLMNOPQRST"),
+          "0a 02 10 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 00")
+checkData("weather negative temps", ID208Protocol.weatherForecastPacket(
+    todayType: 4, current: 99, max: 99, min: 99,
+    future: [.init(type: 4, maxTemp: 99, minTemp: -8), .init(type: 1, maxTemp: 99, minTemp: 13)]),
+    "0a 01 04 63 63 63 00 00 00 04 63 f8 01 63 0d 00 00 00")
 print("all protocol checks passed")

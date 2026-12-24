@@ -295,6 +295,15 @@ struct BotsTab: View {
                             if let s = status?.short ?? summaryFallback() { ble.sendText("Bots: " + s) }
                         }.buttonStyle(.borderedProminent).disabled(!ble.isConnected || status == nil)
                     }
+                    Card(title: "Watch Weather Screen") {
+                        Text("Shows live bot P&L on the watch's Weather screen. Label: A = APEX equity + today's P&L, P = Polymarket paper P&L today. Big number: APEX equity. High/low: today's equity range. Icon: sunny up, cloudy flat, rain down. 3-day row: previous 3 trading days (high = closing equity, low = day P&L in cents). Syncs on connect and every 5 min.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Button(ble.pnlWeatherBusy ? "Syncing..." : "Sync Bot P&L") { ble.syncPnLWeather(manual: true) }
+                            .buttonStyle(.borderedProminent).disabled(!ble.isConnected || ble.pnlWeatherBusy)
+                        if !ble.pnlWeatherStatus.isEmpty {
+                            Text(ble.pnlWeatherStatus).font(.footnote)
+                        }
+                    }
                     if let u = updated { Text("Updated \(timeString(u))").font(.caption).foregroundColor(.secondary) }
                 }
                 .padding()

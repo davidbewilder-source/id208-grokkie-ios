@@ -241,6 +241,18 @@ final class WatchAPI {
         return try JSONDecoder().decode(BotStatus.self, from: data)
     }
 
+    /// Bot P&L mapped to the watch Weather screen.
+    func fetchPnLWeather(refresh: Bool = false) async throws -> PnLWeather {
+        let q = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        let data = try await withFallback(["/watch/pnl-weather", "/api/watch/pnl-weather"]) { p in
+            var r = URLRequest(url: try self.url(p, query: q))
+            r.httpMethod = "GET"
+            r.timeoutInterval = 30
+            return r
+        }
+        return try JSONDecoder().decode(PnLWeather.self, from: data)
+    }
+
     // MARK: media
 
     func mediaControl(_ action: String) async throws -> MediaResponse {
@@ -272,6 +284,43 @@ final class WatchAPI {
             URLRequest(url: try self.url(p))
         }
         return try JSONDecoder().decode(MediaResponse.NowPlaying.self, from: data)
+    }
+}
+
+// MARK: bot P&L for the watch Weather screen
+
+struct PnLWeatherDay: Decodable {
+    let weather_code: Int?
+    let max_temp: Int?
+    let min_temp: Int?
+    let date: String?
+    let pnl: Double?
+    let equity: Double?
+}
+
+/// GET /watch/pnl-weather on the KOHLSPC notes server (port 8796 via /watch-api).
+struct PnLWeather: Decodable {
+    let ok: Bool?
+    let generated: String?
+    let city: String
+    let current_temp: Int
+    let max_temp: Int
+    let min_temp: Int
+    let weather_code: Int
+    let icon: String?
+    let humidity: Int?
+    let uv: Int?
+    let aqi: Int?
+    let future: [PnLWeatherDay]?
+
+    /// One-line description for the iPhone UI.
+    var summary: String {
+        let days = (future ?? []).map { d -> String in
+            let c = d.min_temp ?? 0
+            return (d.date?.suffix(5) ?? "?") + " " + (c > 0 ? "+" : "") + "\(c)c"
+        }.joined(separator: ", ")
+        return "\"\(city)\"  big \(current_temp)  H \(max_temp) / L \(min_temp)  \(icon ?? "")" +
+            (days.isEmpty ? "" : "  | prev days: " + days)
     }
 }
 
