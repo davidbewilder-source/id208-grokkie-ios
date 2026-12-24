@@ -220,14 +220,99 @@ final class WatchBLEManager: NSObject, ObservableObject {
         pumpTx()
     }
 
-    /// Show a message on the watch as ONE notification. The full text (up to 200 characters) is sent
-    /// in a single legacy 05 03 message, which the protocol carries across several 16-byte chunks,
-    /// so the watch shows it as one multi-line alert instead of 20-character pages.
+    // MARK: replies -> watch (iOS notification / ANCS first, safe BLE fallback)
+
+    private static let ancsBLEBackupKey = "id208.ancsBleBackup"
+    /// Deliver replies as an iOS local notification (forwarded to the watch like WhatsApp). Default on.
+    @Published var ancsReplies: Bool = ReplyNotifier.ancsEnabled {
+        didSet { UserDefaults.standard.set(ancsReplies, forKey: ReplyNotifier.ancsKey) }
+    }
+    /// Also send the BLE 05 03 alert (short pages) when the iOS notification was posted. Default off.
+    @Published var bleBackupWithNotification: Bool = UserDefaults.standard.bool(forKey: WatchBLEManager.ancsBLEBackupKey) {
+        didSet { UserDefaults.standard.set(bleBackupWithNotification, forKey: WatchBLEManager.ancsBLEBackupKey) }
+    }
+    @Published private(set) var notificationStatus = ""
+
+    func refreshNotificationStatus() {
+        ReplyNotifier.shared.authorizationStatus { [weak self] st in
+            switch st {
+            case .authorized, .provisional, .ephemeral: self?.notificationStatus = "Notifications allowed"
+            case .denied: self?.notificationStatus = "Notifications OFF: enable them in iOS Settings > Grokkie Watch > Notifications"
+            default: self?.notificationStatus = "Notification permission not decided yet"
+            }
+        }
+    }
+
+    /// Pages waiting to go to the watch over BLE, shown one short legacy notification at a time.
+    private var pageQueue: [String] = []
+    private var pagePumpRunning = false
+    /// Seconds each BLE page stays on the watch before the next page replaces it.
+    static let pageDwellSeconds: Double = 5
+
+    /// Show a reply on the watch.
+    /// 1. If "ANCS notification" is on and iOS notifications are allowed, post a local notification
+    ///    titled "Grokkie" with the full reply; iOS forwards it to the watch exactly like WhatsApp,
+    ///    so the whole text shows across 2-3 lines.
+    /// 2. BLE fallback: the legacy 05 03 alert only displayed short text (17 characters showed, a
+    ///    69-character reply never appeared), so the fallback sends <= 20-character pages, which are
+    ///    known to display, instead of one long alert that the watch silently drops.
     func sendText(_ message: String) {
-        let chunks = ID208Protocol.watchMessageChunks(message)
-        guard !chunks.isEmpty else { return }
-        log("INFO", "Pushing to watch (one alert, \(chunks.count) chunk(s)): \(message)")
-        enqueue(chunks)
+        let clean = message.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        guard !clean.isEmpty else { return }
+        guard ancsReplies else {
+            sendBLEPages(clean, reason: "ANCS notification off")
+            return
+        }
+        ReplyNotifier.shared.authorizationStatus { [weak self] st in
+            guard let self = self else { return }
+            switch st {
+            case .authorized, .provisional, .ephemeral:
+                ReplyNotifier.shared.post(body: clean) { ok in
+                    if ok {
+                        self.log("INFO", "Reply posted as iOS notification (ANCS -> watch): \(clean)")
+                        if self.bleBackupWithNotification { self.sendBLEPages(clean, reason: "BLE backup") }
+                    } else {
+                        self.sendBLEPages(clean, reason: "iOS notification failed")
+                    }
+                }
+            default:
+                self.sendBLEPages(clean, reason: "iOS notifications not allowed")
+            }
+        }
+    }
+
+    /// Post a test notification so Kohl can check that Grokkie Watch notifications reach the watch.
+    func sendTestNotification() {
+        ReplyNotifier.shared.post(body: "Test from Grokkie: this is a longer reply that should wrap across two or three lines on the watch, like WhatsApp.") { [weak self] ok in
+            self?.log("INFO", ok ? "Test notification posted" : "Test notification FAILED (notifications not allowed?)")
+            self?.refreshNotificationStatus()
+        }
+    }
+
+    private func sendBLEPages(_ message: String, reason: String) {
+        let pages = ID208Protocol.watchPages(message)
+        guard !pages.isEmpty else { return }
+        log("INFO", "BLE fallback (\(reason)): \(message) (\(pages.count) page(s) of <= 20 chars)")
+        pageQueue.append(contentsOf: pages)
+        pumpPages()
+    }
+
+    private func pumpPages() {
+        guard !pagePumpRunning else { return }
+        pagePumpRunning = true
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            while !self.pageQueue.isEmpty {
+                let page = self.pageQueue.removeFirst()
+                let chunks = ID208Protocol.watchTextChunks(page)
+                self.log("INFO", "Watch page: \(page) (\(chunks.count) chunk(s))")
+                self.enqueue(chunks)
+                if !self.pageQueue.isEmpty {
+                    try? await Task.sleep(nanoseconds: UInt64(Self.pageDwellSeconds * 1_000_000_000))
+                }
+            }
+            self.pagePumpRunning = false
+        }
     }
 
     private func pumpTx() {

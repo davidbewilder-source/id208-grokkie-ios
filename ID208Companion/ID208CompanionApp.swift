@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import CoreBluetooth
+import UserNotifications
 
 @main
 struct ID208CompanionApp: App {
@@ -22,7 +23,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // Touch the singleton so the restoring CBCentralManager exists as early as possible.
         _ = WatchBLEManager.shared
         _ = BackgroundVoiceUploader.shared
+        // Ask for notification permission so Grokkie replies can reach the watch like WhatsApp (ANCS).
+        ReplyNotifier.shared.configure()
         return true
+    }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        WatchBLEManager.shared.refreshNotificationStatus()
     }
 
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
@@ -137,9 +144,25 @@ struct WatchTab: View {
                         }
                     }
 
+                    Card(title: "Reply Delivery") {
+                        Toggle("ANCS notification (WhatsApp-style)", isOn: $ble.ancsReplies)
+                        Text("On: replies are posted as an iPhone notification titled Grokkie, which the watch shows in full across 2-3 lines like WhatsApp. Allow notifications when iOS asks, and keep Grokkie Watch notifications on in the watch's notification settings.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if !ble.notificationStatus.isEmpty {
+                            Text(ble.notificationStatus).font(.footnote)
+                                .foregroundColor(ble.notificationStatus == "Notifications allowed" ? .green : .orange)
+                        }
+                        Toggle("Also send BLE backup pages", isOn: $ble.bleBackupWithNotification)
+                            .disabled(!ble.ancsReplies)
+                        Text("If notifications are off, replies fall back to Bluetooth as short pages of up to 20 characters, which the watch does display.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Button("Send test notification") { ble.sendTestNotification() }
+                            .buttonStyle(.bordered)
+                    }
+
                     Card(title: "Send to Watch") {
                         TextField("Message", text: $testMessage).textFieldStyle(.roundedBorder)
-                        Button("Send (05 03)") { ble.sendText(testMessage) }
+                        Button("Send") { ble.sendText(testMessage) }
                             .buttonStyle(.borderedProminent).disabled(!ble.isConnected || testMessage.isEmpty)
                     }
 
