@@ -97,6 +97,12 @@ let wantPieces = [
  "33 00 00 00 41 39 39 20 2b 30 20 50 2d 34 36 34 83 00"
 ]
 check("v3 split 20", pieces, wantPieces)
+if ID208Protocol.v3WriteChunkLimit(withoutResponseMax: 512) == 20 && ID208Protocol.v3WriteChunkLimit(withoutResponseMax: 182) == 182
+    && ID208Protocol.v3WriteChunkLimit(withoutResponseMax: 20) == 20 && ID208Protocol.v3WriteChunkLimit(withoutResponseMax: 0) == 20 {
+    print("PASS v3 chunk limit never uses 512")
+} else { print("FAIL v3 chunk limit"); exit(1) }
+let bigPieces = ID208Protocol.splitV3Frame(wframe, maxLen: ID208Protocol.v3WriteChunkLimit(withoutResponseMax: 182))
+if bigPieces.allSatisfy({ $0.count <= 182 }) && bigPieces.count == 2 { print("PASS v3 split 182") } else { print("FAIL v3 split 182 \(bigPieces.map { $0.count })"); exit(1) }
 // Reassembly check: strip continuation markers and compare with the frame.
 var re = [UInt8](pieces[0])
 for p in pieces.dropFirst() { re += Array([UInt8](p).dropFirst()) }

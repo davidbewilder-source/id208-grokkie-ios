@@ -69,6 +69,9 @@ final class WatchBLEManager: NSObject, ObservableObject {
     // write queue (serialised, paced)
     private var txQueue: [Data] = []
     private var txBusy = false
+    /// Recent writes (time, type, bytes, head) so a delayed didWriteValueFor error names the packet that failed.
+    private var recentWrites: [(time: Date, type: String, len: Int, head: String)] = []
+    private var writePropsLogged = false
 
     // voice stream state
     private var voiceBuffer = Data()
@@ -254,7 +257,16 @@ final class WatchBLEManager: NSObject, ObservableObject {
     @Published var bleBackupWithNotification: Bool = UserDefaults.standard.bool(forKey: WatchBLEManager.ancsBLEBackupKey) {
         didSet { UserDefaults.standard.set(bleBackupWithNotification, forKey: WatchBLEManager.ancsBLEBackupKey) }
     }
+    /// Grokkie notifications silent on the iPhone (no sound); the watch still shows and vibrates. Default on.
+    @Published var silentOnPhone: Bool = ReplyNotifier.silentOnPhone {
+        didSet { UserDefaults.standard.set(silentOnPhone, forKey: ReplyNotifier.silentKey) }
+    }
     @Published private(set) var notificationStatus = ""
+
+    /// Same reply text posted again within this window is treated as a duplicate and not posted again.
+    static let duplicateReplyWindow: TimeInterval = 5
+    private var lastPostedReply = ""
+    private var lastPostedReplyAt = Date.distantPast
 
     func refreshNotificationStatus() {
         ReplyNotifier.shared.authorizationStatus { [weak self] st in
@@ -282,6 +294,13 @@ final class WatchBLEManager: NSObject, ObservableObject {
     func sendText(_ message: String) {
         let clean = message.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
         guard !clean.isEmpty else { return }
+        if clean == lastPostedReply && Date().timeIntervalSince(lastPostedReplyAt) < Self.duplicateReplyWindow {
+            log("INFO", String(format: "Duplicate reply suppressed (same text posted %.1f s ago): %@",
+                               Date().timeIntervalSince(lastPostedReplyAt), clean))
+            return
+        }
+        lastPostedReply = clean
+        lastPostedReplyAt = Date()
         guard ancsReplies else {
             sendBLEPages(clean, reason: "ANCS notification off")
             return
@@ -344,6 +363,10 @@ final class WatchBLEManager: NSObject, ObservableObject {
         let type: CBCharacteristicWriteType = c.properties.contains(.write) ? .withResponse : .withoutResponse
         txBusy = true
         p.writeValue(d, for: c, type: type)
+        let b = [UInt8](d)
+        recentWrites.append((Date(), type == .withResponse ? "withResponse" : "withoutResponse", d.count,
+                             ID208Protocol.hex(Array(b.prefix(10)))))
+        if recentWrites.count > 12 { recentWrites.removeFirst(recentWrites.count - 12) }
         log("TX", "[0AF6] " + ID208Protocol.hex(d))
         let delay = type == .withResponse ? 0.03 : 0.12
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -351,6 +374,24 @@ final class WatchBLEManager: NSObject, ObservableObject {
             self.txBusy = false
             self.pumpTx()
         }
+    }
+
+    /// Log 0AF6 properties and both write limits (withResponse can be 512 = Long Write; withoutResponse = ATT MTU - 3).
+    private func logWriteLimits(_ p: CBPeripheral, _ c: CBCharacteristic, when: String) {
+        let pr = c.properties
+        var names: [String] = []
+        if pr.contains(.write) { names.append("write") }
+        if pr.contains(.writeWithoutResponse) { names.append("writeWithoutResponse") }
+        if pr.contains(.notify) { names.append("notify") }
+        if pr.contains(.indicate) { names.append("indicate") }
+        if pr.contains(.read) { names.append("read") }
+        let wr = p.maximumWriteValueLength(for: .withResponse)
+        let nr = p.maximumWriteValueLength(for: .withoutResponse)
+        let type = pr.contains(.write) ? "withResponse" : "withoutResponse"
+        log("INFO", "0AF6 \(when): properties [\(names.joined(separator: ", "))] raw 0x\(String(pr.rawValue, radix: 16)); " +
+            "max write withResponse \(wr), withoutResponse \(nr) (ATT MTU - 3); writes use \(type); " +
+            "V3 chunk limit \(ID208Protocol.v3WriteChunkLimit(withoutResponseMax: nr))")
+        writePropsLogged = true
     }
 
     // MARK: bot P&L -> watch Weather screen
@@ -393,9 +434,18 @@ final class WatchBLEManager: NSObject, ObservableObject {
                     let frame = ID208Protocol.weatherV3Frame(
                         city: w.city, type: w.weather_code, current: w.current_temp, max: w.max_temp, min: w.min_temp,
                         future: days, seq: self.v3Seq)
-                    let maxLen = self.peripheral?.maximumWriteValueLength(for: .withResponse) ?? 20
+                    if let pp = self.peripheral, let cc = self.writeChar, !self.writePropsLogged {
+                        self.logWriteLimits(pp, cc, when: "before weather sync")
+                    }
+                    // Never size chunks from maximumWriteValueLength(.withResponse) (512 = Long Write, rejected by 0AF6).
+                    let noResp = self.peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 20
+                    let withResp = self.peripheral?.maximumWriteValueLength(for: .withResponse) ?? 0
+                    let maxLen = ID208Protocol.v3WriteChunkLimit(withoutResponseMax: noResp)
                     let pieces = ID208Protocol.splitV3Frame(frame, maxLen: maxLen)
-                    self.log("INFO", "Weather V3 frame \(frame.count) bytes -> \(pieces.count) write(s), max write \(maxLen)")
+                    self.log("INFO", "Weather V3 frame \(frame.count) bytes -> \(pieces.count) write(s), chunk limit \(maxLen) " +
+                        "(max withoutResponse \(noResp), withResponse \(withResp)); pieces " +
+                        pieces.map { "\($0.count)B" }.joined(separator: "+") +
+                        "; continuations start with 0x33")
                     self.enqueue(pieces)
                     // Legacy weather (0A 01 data + 0A 02 city), kept for older firmware; ignored if unsupported.
                     let forecast = ID208Protocol.weatherForecastPacket(
@@ -757,7 +807,10 @@ extension WatchBLEManager: CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         for c in service.characteristics ?? [] {
-            if c.uuid == CBUUID(string: ID208Protocol.writeUUID) { writeChar = c }
+            if c.uuid == CBUUID(string: ID208Protocol.writeUUID) {
+                writeChar = c
+                logWriteLimits(p, c, when: "discovered")
+            }
             if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) || c.uuid == CBUUID(string: ID208Protocol.bulkNotifyUUID) {
                 if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) { notifyChar = c }
                 p.setNotifyValue(true, for: c)
@@ -797,6 +850,16 @@ extension WatchBLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
-        if let e = error { log("ERR", "Write failed: \(e.localizedDescription)") }
+        guard let e = error else { return }
+        // iOS reports write errors late (up to ~1 s), so name the largest recent write: an oversized
+        // packet is the usual cause of "The request is not supported".
+        let now = Date()
+        let recent = recentWrites.filter { now.timeIntervalSince($0.time) < 3.0 }
+        var detail = ""
+        if let big = recent.max(by: { $0.len < $1.len }) {
+            detail = String(format: "; largest write in last 3 s: %d bytes %@ %@ (%.2f s ago)",
+                            big.len, big.type, big.head, now.timeIntervalSince(big.time))
+        }
+        log("ERR", "Write failed [\(c.uuid.uuidString.prefix(4))]: \(e.localizedDescription)" + detail)
     }
 }

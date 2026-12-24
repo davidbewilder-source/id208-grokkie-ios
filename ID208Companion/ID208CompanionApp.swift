@@ -152,6 +152,9 @@ struct WatchTab: View {
                             Text(ble.notificationStatus).font(.footnote)
                                 .foregroundColor(ble.notificationStatus == "Notifications allowed" ? .green : .orange)
                         }
+                        Toggle("Silent on iPhone (watch still alerts)", isOn: $ble.silentOnPhone)
+                        Text("On: Grokkie reply and test notifications make no sound on the iPhone. They still appear and are forwarded to the watch, which shows and vibrates for them.")
+                            .font(.footnote).foregroundColor(.secondary)
                         Toggle("Also send BLE backup pages", isOn: $ble.bleBackupWithNotification)
                             .disabled(!ble.ancsReplies)
                         Text("If notifications are off, replies fall back to Bluetooth as short pages of up to 20 characters, which the watch does display.")

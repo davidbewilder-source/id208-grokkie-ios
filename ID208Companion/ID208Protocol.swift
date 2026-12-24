@@ -224,6 +224,16 @@ enum ID208Protocol {
         return out
     }
 
+    /// Bytes per 0AF6 write for a long v3 frame.
+    /// CoreBluetooth's maximumWriteValueLength(.withResponse) is 512 (ATT Long/Prepare Write), which the
+    /// ID208 Plus 0AF6 rejects ("The request is not supported"). One ATT packet carries at most
+    /// maximumWriteValueLength(.withoutResponse) = ATT MTU - 3 bytes, so chunks never exceed that.
+    /// Gadgetbridge VeryFitSupport.write uses max(20, MTU - 3). If iOS reports nothing usable, use 20.
+    static func v3WriteChunkLimit(withoutResponseMax: Int) -> Int {
+        if withoutResponseMax < 20 || withoutResponseMax >= 512 { return 20 }
+        return withoutResponseMax
+    }
+
     static func isV3(_ b: [UInt8]) -> Bool {
         b.count >= 6 && b[0] == 0x33 && b[1] == 0xDA && b[2] == 0xAD && b[3] == 0xDA && b[4] == 0xAD
     }

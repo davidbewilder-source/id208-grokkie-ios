@@ -14,6 +14,13 @@ final class ReplyNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// UserDefaults key for the "ANCS notification" toggle (default on).
     static let ancsKey = "id208.ancsReplies"
     static let threadId = "grokkie.watch.replies"
+    /// UserDefaults key for "Silent on iPhone (watch still alerts)" (default on).
+    static let silentKey = "id208.silentOnPhone"
+
+    static var silentOnPhone: Bool {
+        if UserDefaults.standard.object(forKey: silentKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: silentKey)
+    }
 
     private override init() { super.init() }
 
@@ -50,7 +57,8 @@ final class ReplyNotifier: NSObject, UNUserNotificationCenterDelegate {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = clean
-        content.sound = .default
+        let silent = Self.silentOnPhone
+        content.sound = silent ? nil : .default
         content.threadIdentifier = Self.threadId
         if #available(iOS 15.0, *) {
             content.interruptionLevel = .timeSensitive
@@ -65,10 +73,11 @@ final class ReplyNotifier: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let silent = Self.silentOnPhone
         if #available(iOS 14.0, *) {
-            completionHandler([.banner, .list, .sound])
+            completionHandler(silent ? [.banner, .list] : [.banner, .list, .sound])
         } else {
-            completionHandler([.alert, .sound])
+            completionHandler(silent ? [.alert] : [.alert, .sound])
         }
     }
 }
