@@ -133,3 +133,9 @@ if let st = ID208Protocol.parseNoticeStatus([0x02, 0x10, 0x55, 0xFE, 0xFF, 0x55]
     print("PASS notice status on")
 } else { print("FAIL notice status on"); exit(1) }
 print("all protocol checks passed")
+
+
+check("mtu query", [Data(ID208Protocol.getMTU)], ["02 f0"])
+check("func table query", [Data(ID208Protocol.getFuncTable)], ["02 02"])
+check("watchface list v3 0x31", [Data(ID208Protocol.watchfaceList(seq: 1))], ["33 da ad da ad 01 0b 00 31 00 01 00 5d 85"])
+check("dial list v3 0x06", [Data(ID208Protocol.dialListOld(seq: 1))], ["33 da ad da ad 01 0b 00 06 00 01 00 99 f8"])

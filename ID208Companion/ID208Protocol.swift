@@ -241,6 +241,68 @@ enum ID208Protocol {
     /// v3 cmd 0x1A: function table query.
     static func v3FuncTable(seq: UInt16) -> [UInt8] { buildV3(cmd: 0x001A, seq: seq) }
 
+    // MARK: read-only dial probe queries (no 0xD1, no flash writes)
+
+    /// GET MTU / BLE info. Read-only.
+    static let getMTU: [UInt8] = [0x02, 0xF0]
+    /// GET function table. Read-only.
+    static let getFuncTable: [UInt8] = [0x02, 0x02]
+
+    /// v3 cmd 0x31: installed watch-face list. Read-only query.
+    static func watchfaceList(seq: UInt16) -> [UInt8] { buildV3(cmd: 0x0031, seq: seq) }
+
+    /// v3 cmd 0x06: older dial-list query. Read-only.
+    static func dialListOld(seq: UInt16) -> [UInt8] { buildV3(cmd: 0x0006, seq: seq) }
+
+    static func v3Command(_ frame: [UInt8]) -> Int? {
+        guard frame.count >= 10, isV3(frame) else { return nil }
+        return Int(frame[8]) | (Int(frame[9]) << 8)
+    }
+
+    /// Pull printable ASCII runs (dial filenames) out of a reassembled v3 frame payload.
+    static func extractASCIINames(_ frame: [UInt8], minLen: Int = 3) -> [String] {
+        guard frame.count > 14 else { return [] }
+        let payload = Array(frame[12..<(frame.count - 2)])
+        var names: [String] = []
+        var cur: [UInt8] = []
+        func flush() {
+            if cur.count >= minLen, let s = String(bytes: cur, encoding: .ascii) {
+                names.append(s)
+            }
+            cur.removeAll()
+        }
+        for b in payload {
+            if b >= 0x20 && b < 0x7F { cur.append(b) } else { flush() }
+        }
+        flush()
+        return names
+    }
+
+    /// Reassemble v3 replies. Continuations start with 0x33 and drop that marker byte.
+    static func reassembleV3(_ packets: [[UInt8]]) -> [[UInt8]] {
+        var frames: [[UInt8]] = []
+        var buf: [UInt8] = []
+        var expected = 0
+        for b in packets {
+            if isV3(b) {
+                expected = b.count >= 8 ? (Int(b[6]) | (Int(b[7]) << 8)) + 3 : b.count
+                if b.count >= expected {
+                    frames.append(Array(b.prefix(expected)))
+                    buf = []
+                } else {
+                    buf = b
+                }
+            } else if !buf.isEmpty && b.first == 0x33 {
+                buf += b.dropFirst()
+                if buf.count >= expected {
+                    frames.append(Array(buf.prefix(expected)))
+                    buf = []
+                }
+            }
+        }
+        return frames
+    }
+
     // MARK: v3 weather (cmd 0x003A) — Gadgetbridge VeryFitProtocol.weather layout
 
     static let weatherV3CityMaxBytes = 29

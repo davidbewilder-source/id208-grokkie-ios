@@ -518,6 +518,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
     private func handle(_ data: Data, channel: String) {
         let b = [UInt8](data)
         log("RX", "[\(channel)] " + ID208Protocol.hex(data))
+        recordDialProbePacket(b, channel: channel)
         guard b.count >= 2 else { return }
         noteV3Reply(b, channel: channel)
         if b[0] == 0x0A || (b[0] == 0x03 && b[1] == 0x2D) || (b[0] == 0x02 && b[1] == 0xB1) {
@@ -701,6 +702,138 @@ final class WatchBLEManager: NSObject, ObservableObject {
         voiceLog.removeAll()
         UserDefaults.standard.removeObject(forKey: Self.voiceLogKey)
     }
+
+    // MARK: read-only dial probe
+
+    @Published private(set) var dialProbeStatus = ""
+    @Published private(set) var dialProbeBusy = false
+    @Published private(set) var dialProbeSummary = ""
+
+    private var dialProbeCollecting = false
+    private var dialProbeRX: [[String: String]] = []
+    private var dialProbeTX: [[String: String]] = []
+
+    private func recordDialProbePacket(_ b: [UInt8], channel: String) {
+        guard dialProbeCollecting else { return }
+        dialProbeRX.append([
+            "channel": channel,
+            "hex": ID208Protocol.hex(b),
+        ])
+    }
+
+    /// Read-only queries only: 02 F0, 02 01, 02 02, V3 0x1A, V3 0x31, V3 0x06.
+    /// Never sends 0xD1 file-transfer commands and never writes watch-face flash.
+    func probeWatchFaces() {
+        guard isConnected else {
+            dialProbeStatus = "Watch not connected"
+            return
+        }
+        guard !dialProbeBusy else { return }
+        dialProbeBusy = true
+        dialProbeStatus = "Probing watch faces (read-only)..."
+        dialProbeSummary = ""
+        dialProbeRX = []
+        dialProbeTX = []
+        dialProbeCollecting = true
+
+        var queries: [(String, [UInt8])] = []
+        queries.append(("02 F0 MTU", ID208Protocol.getMTU))
+        queries.append(("02 01 device info", ID208Protocol.getDeviceInfo))
+        queries.append(("02 02 function table", ID208Protocol.getFuncTable))
+        v3Seq &+= 1
+        queries.append(("V3 0x1A function table", ID208Protocol.v3FuncTable(seq: v3Seq)))
+        v3Seq &+= 1
+        queries.append(("V3 0x31 watchface list", ID208Protocol.watchfaceList(seq: v3Seq)))
+        v3Seq &+= 1
+        queries.append(("V3 0x06 dial list", ID208Protocol.dialListOld(seq: v3Seq)))
+
+        for (label, bytes) in queries {
+            dialProbeTX.append(["label": label, "hex": ID208Protocol.hex(bytes)])
+            log("INFO", "Dial probe TX \(label): \(ID208Protocol.hex(bytes))")
+            enqueue(Data(bytes))
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.finishDialProbe()
+        }
+    }
+
+    private func finishDialProbe() {
+        dialProbeCollecting = false
+        let packets = dialProbeRX.compactMap { item -> [UInt8]? in
+            guard let hex = item["hex"] else { return nil }
+            let parts = hex.split(separator: " ")
+            return parts.compactMap { UInt8($0, radix: 16) }
+        }
+        let frames = ID208Protocol.reassembleV3(packets)
+        var names: [String] = []
+        var frameRows: [[String: Any]] = []
+        for f in frames {
+            let cmd = ID208Protocol.v3Command(f) ?? -1
+            let found = (cmd == 0x31 || cmd == 0x06) ? ID208Protocol.extractASCIINames(f) : []
+            for n in found where !names.contains(n) { names.append(n) }
+            frameRows.append([
+                "cmd": String(format: "0x%02X", cmd),
+                "hex": ID208Protocol.hex(f),
+                "names": found,
+                "bytes": f.count,
+            ])
+        }
+
+        var mtu: [String: Any] = [:]
+        if let p = peripheral {
+            let noResp = p.maximumWriteValueLength(for: .withoutResponse)
+            let withResp = p.maximumWriteValueLength(for: .withResponse)
+            mtu["without_response_max"] = noResp
+            mtu["with_response_max"] = withResp
+            mtu["att_mtu_estimate"] = noResp + 3
+        }
+        for pkt in packets where pkt.count >= 7 && pkt[0] == 0x02 && pkt[1] == 0xF0 {
+            mtu["reply_hex"] = ID208Protocol.hex(pkt)
+            mtu["status"] = Int(pkt[2])
+            mtu["tx_mtu"] = Int(pkt[3]) | (Int(pkt[4]) << 8)
+            if pkt.count >= 7 {
+                mtu["rx_mtu"] = Int(pkt[5]) | (Int(pkt[6]) << 8)
+            }
+        }
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let payload: [String: Any] = [
+            "source": "id208-grokkie-ios",
+            "read_only": true,
+            "captured_at": iso.string(from: Date()),
+            "device_name": deviceName,
+            "connected": isConnected,
+            "queries": dialProbeTX,
+            "raw_rx": dialProbeRX,
+            "v3_frames": frameRows,
+            "dial_filenames": names,
+            "mtu": mtu,
+            "note": "Read-only dial probe. No 0xD1 transfer and no flash write.",
+        ]
+
+        let nameText = names.isEmpty ? "no dial filenames parsed" : names.joined(separator: ", ")
+        dialProbeSummary = "Dials: \(nameText)\nRX packets: \(dialProbeRX.count) · V3 frames: \(frames.count)"
+        dialProbeStatus = "Probe captured. Uploading..."
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await WatchAPI.shared.postDialProbe(payload)
+                await MainActor.run {
+                    self.dialProbeStatus = "Probe saved on KOHLSPC. \(nameText)"
+                    self.dialProbeBusy = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.dialProbeStatus = "Probe captured, upload failed: \(error.localizedDescription)"
+                    self.dialProbeBusy = false
+                }
+            }
+        }
+    }
+
 }
 
 extension WatchBLEManager: CBCentralManagerDelegate {
@@ -862,4 +995,5 @@ extension WatchBLEManager: CBPeripheralDelegate {
         }
         log("ERR", "Write failed [\(c.uuid.uuidString.prefix(4))]: \(e.localizedDescription)" + detail)
     }
+
 }

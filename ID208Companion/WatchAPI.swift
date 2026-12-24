@@ -253,6 +253,19 @@ final class WatchAPI {
         return try JSONDecoder().decode(PnLWeather.self, from: data)
     }
 
+    /// Upload a read-only dial-probe capture to KOHLSPC.
+    func postDialProbe(_ payload: [String: Any]) async throws {
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        _ = try await withFallback(["/watch/dial-probe", "/api/watch/dial-probe"]) { p in
+            var r = URLRequest(url: try self.url(p))
+            r.httpMethod = "POST"
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = body
+            r.timeoutInterval = 30
+            return r
+        }
+    }
+
     // MARK: media
 
     func mediaControl(_ action: String) async throws -> MediaResponse {

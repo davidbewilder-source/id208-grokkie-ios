@@ -171,6 +171,24 @@ struct WatchTab: View {
                         }
                     }
 
+                    Card(title: "Watch Face Probe") {
+                        Text("Read-only. Asks the watch for its MTU, device info, function table, and installed watch-face list. It does not upload a watch face or write flash.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Button(ble.dialProbeBusy ? "Probing..." : "Probe Watch Faces (Read-Only)") {
+                            ble.probeWatchFaces()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!ble.isConnected || ble.dialProbeBusy)
+                        if !ble.dialProbeStatus.isEmpty {
+                            Text(ble.dialProbeStatus).font(.footnote)
+                        }
+                        if !ble.dialProbeSummary.isEmpty {
+                            Text(ble.dialProbeSummary)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
                     Card(title: "Send to Watch") {
                         TextField("Message", text: $testMessage).textFieldStyle(.roundedBorder)
                         Button("Send") { ble.sendText(testMessage) }
