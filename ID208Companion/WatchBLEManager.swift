@@ -840,102 +840,6 @@ final class WatchBLEManager: NSObject, ObservableObject {
         }
     }
 
-}
-
-extension WatchBLEManager: CBCentralManagerDelegate {
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        log("INFO", "Bluetooth state: \(central.state.rawValue)")
-        if central.state == .poweredOn { reconnectSaved() }
-        refreshState()
-    }
-
-    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        log("INFO", "Restored by iOS in background")
-        if let ps = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
-            for p in ps {
-                p.delegate = self
-                peripheral = p
-                deviceName = p.name ?? "ID208 Plus"
-                if savedUUID == nil {
-                    savedUUID = p.identifier
-                    UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.savedPeripheralKey)
-                }
-                if p.state == .connected {
-                    isConnected = true
-                    if let svcs = p.services, !svcs.isEmpty {
-                        for s in svcs {
-                            for c in s.characteristics ?? [] {
-                                if c.uuid == CBUUID(string: ID208Protocol.writeUUID) { writeChar = c }
-                                if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) {
-                                    notifyChar = c
-                                    if !c.isNotifying { p.setNotifyValue(true, for: c) }
-                                    backgroundReady = c.isNotifying
-                                }
-                            }
-                        }
-                    } else {
-                        p.discoverServices(nil)
-                    }
-                }
-            }
-        }
-        refreshState()
-    }
-
-    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
-                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
-        let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
-        let hasService = services.contains(CBUUID(string: ID208Protocol.serviceUUID))
-        let looksLikeWatch = hasService || advName.localizedCaseInsensitiveContains("ID208")
-            || advName.localizedCaseInsensitiveContains("veryfit") || advName.localizedCaseInsensitiveContains("ID2")
-        guard looksLikeWatch else { return }
-        if !discovered.contains(where: { $0.identifier == p.identifier }) {
-            discovered.append(p)
-            log("INFO", "Found \(advName.isEmpty ? p.identifier.uuidString : advName) rssi \(RSSI)")
-        }
-        // Auto-pick the saved watch if it shows up again with a new identity.
-        if let s = savedUUID, p.identifier == s, peripheral == nil { connect(p) }
-    }
-
-    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
-        isConnected = true
-        deviceName = p.name ?? "ID208 Plus"
-        log("INFO", "Connected to \(deviceName)")
-        p.delegate = self
-        p.discoverServices(nil)
-        refreshState()
-    }
-
-    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        log("ERR", "Connect failed: \(error?.localizedDescription ?? "unknown")")
-        isConnected = false
-        if savedUUID == p.identifier && central.state == .poweredOn {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reconnectSaved() }
-        }
-        refreshState()
-    }
-
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        isConnected = false
-        backgroundReady = false
-        stopPnLWeatherTimer()
-        stopHourlyFaceTimer()
-        abortFaceTransferOnDisconnect()
-        writeChar = nil
-        notifyChar = nil
-        streaming = false
-        streamActive = false
-        txQueue.removeAll()
-        txBusy = false
-        log("INFO", "Disconnected\(error != nil ? ": " + error!.localizedDescription : "")")
-        if savedUUID == p.identifier && central.state == .poweredOn {
-            p.delegate = self
-            central.connect(p, options: nil)   // pending reconnect
-            log("INFO", "Auto-reconnect queued")
-        }
-        refreshState()
-    }
     // MARK: 0xD1 P&L Watch Face Upload + Hourly Sync
 
     private static let hourlyFaceSyncKey = "id208.hourlyFaceSync"
@@ -1201,6 +1105,102 @@ extension WatchBLEManager: CBCentralManagerDelegate {
         }
     }
 
+}
+
+extension WatchBLEManager: CBCentralManagerDelegate {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        log("INFO", "Bluetooth state: \(central.state.rawValue)")
+        if central.state == .poweredOn { reconnectSaved() }
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        log("INFO", "Restored by iOS in background")
+        if let ps = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
+            for p in ps {
+                p.delegate = self
+                peripheral = p
+                deviceName = p.name ?? "ID208 Plus"
+                if savedUUID == nil {
+                    savedUUID = p.identifier
+                    UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.savedPeripheralKey)
+                }
+                if p.state == .connected {
+                    isConnected = true
+                    if let svcs = p.services, !svcs.isEmpty {
+                        for s in svcs {
+                            for c in s.characteristics ?? [] {
+                                if c.uuid == CBUUID(string: ID208Protocol.writeUUID) { writeChar = c }
+                                if c.uuid == CBUUID(string: ID208Protocol.notifyUUID) {
+                                    notifyChar = c
+                                    if !c.isNotifying { p.setNotifyValue(true, for: c) }
+                                    backgroundReady = c.isNotifying
+                                }
+                            }
+                        }
+                    } else {
+                        p.discoverServices(nil)
+                    }
+                }
+            }
+        }
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? p.name ?? ""
+        let services = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let hasService = services.contains(CBUUID(string: ID208Protocol.serviceUUID))
+        let looksLikeWatch = hasService || advName.localizedCaseInsensitiveContains("ID208")
+            || advName.localizedCaseInsensitiveContains("veryfit") || advName.localizedCaseInsensitiveContains("ID2")
+        guard looksLikeWatch else { return }
+        if !discovered.contains(where: { $0.identifier == p.identifier }) {
+            discovered.append(p)
+            log("INFO", "Found \(advName.isEmpty ? p.identifier.uuidString : advName) rssi \(RSSI)")
+        }
+        // Auto-pick the saved watch if it shows up again with a new identity.
+        if let s = savedUUID, p.identifier == s, peripheral == nil { connect(p) }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        isConnected = true
+        deviceName = p.name ?? "ID208 Plus"
+        log("INFO", "Connected to \(deviceName)")
+        p.delegate = self
+        p.discoverServices(nil)
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        log("ERR", "Connect failed: \(error?.localizedDescription ?? "unknown")")
+        isConnected = false
+        if savedUUID == p.identifier && central.state == .poweredOn {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reconnectSaved() }
+        }
+        refreshState()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        isConnected = false
+        backgroundReady = false
+        stopPnLWeatherTimer()
+        stopHourlyFaceTimer()
+        abortFaceTransferOnDisconnect()
+        writeChar = nil
+        notifyChar = nil
+        streaming = false
+        streamActive = false
+        txQueue.removeAll()
+        txBusy = false
+        log("INFO", "Disconnected\(error != nil ? ": " + error!.localizedDescription : "")")
+        if savedUUID == p.identifier && central.state == .poweredOn {
+            p.delegate = self
+            central.connect(p, options: nil)   // pending reconnect
+            log("INFO", "Auto-reconnect queued")
+        }
+        refreshState()
+    }
 }
 
 extension WatchBLEManager: CBPeripheralDelegate {
