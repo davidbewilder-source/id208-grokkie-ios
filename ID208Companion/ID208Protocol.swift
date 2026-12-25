@@ -518,7 +518,7 @@ enum ID208Protocol {
         var nameBytes = Array(fileName.utf8.prefix(30))
         while nameBytes.count < 30 { nameBytes.append(0) }
         payload.append(contentsOf: nameBytes)
-        return v3Frame(cmd: 0x08, seq: seq, payload: payload)
+        return buildV3(cmd: 0x0008, seq: seq, payload: payload)
     }
 
     static func additiveSum32(_ data: Data) -> UInt32 {
