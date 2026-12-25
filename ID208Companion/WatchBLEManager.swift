@@ -873,6 +873,9 @@ final class WatchBLEManager: NSObject, ObservableObject {
     private var d1BatchSize: Int = 10
     private var d1NextOffset: Int = 0
     private var d1Watchdog: DispatchWorkItem? = nil
+    /// True while a partial final batch (< PRN packets) has been queued and we are
+    /// waiting out the settle delay before sending D1 03 ourselves.
+    private var d1PartialFinalPending = false
     private var hourlyFaceTimer: Timer? = nil
     private var faceBgTask: UIBackgroundTaskIdentifier = .invalid
 
@@ -986,6 +989,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
         d1OriginalSize = originalSize
         d1Checksum = sum32
         d1NextOffset = 0
+        d1PartialFinalPending = false
         d1Phase = .waitingOrigSize
 
         let kb = String(format: "%.1f KB", Double(lzData.count) / 1024.0)
@@ -1007,16 +1011,26 @@ final class WatchBLEManager: NSObject, ObservableObject {
         }
     }
 
+    /// Sends D1 03 (endTransfer + checksum) exactly once. The watch decompresses the LZ
+    /// payload and writes ~497 KB to flash before replying, so allow a generous 25 s.
+    private func sendD1EndTransfer() {
+        guard d1Phase == .sendingBatches, isConnected else { return }
+        d1PartialFinalPending = false
+        d1Phase = .waitingEnd
+        faceSyncProgress = 0.98
+        faceSyncStatus = "Verifying checksum on watch..."
+        let pkt = ID208Protocol.d1EndTransfer(sum32: d1Checksum)
+        log("TX", String(format: "D1 03 endTransfer sum32=0x%08X", d1Checksum))
+        writeD1Direct(pkt)
+        resetD1Watchdog(seconds: 25.0, label: "D1 03 END ACK")
+    }
+
     private func sendNextD1Batch() {
         guard d1Phase == .sendingBatches, isConnected else { return }
         if d1NextOffset >= d1Payload.count {
-            d1Phase = .waitingEnd
-            faceSyncProgress = 0.98
-            faceSyncStatus = "Verifying checksum on watch..."
-            let pkt = ID208Protocol.d1EndTransfer(sum32: d1Checksum)
-            log("TX", String(format: "D1 03 endTransfer sum32=0x%08X", d1Checksum))
-            writeD1Direct(pkt)
-            resetD1Watchdog(seconds: 12.0, label: "D1 03 END ACK")
+            // Reached only after the D1 02 ACK of a final batch that was an exact
+            // multiple of PRN packets (or an empty payload).
+            sendD1EndTransfer()
             return
         }
 
@@ -1041,6 +1055,21 @@ final class WatchBLEManager: NSObject, ObservableObject {
         let frac = Double(d1NextOffset) / Double(max(1, d1Payload.count))
         faceSyncProgress = min(0.97, frac)
         faceSyncStatus = String(format: "Uploading P&L face... %d%% (%d/%d B)", Int(frac * 100), d1NextOffset, d1Payload.count)
+        let sent = chunks.count
+        if d1NextOffset >= d1Payload.count && sent < d1BatchSize {
+            // Partial final batch (< PRN packets): the watch only emits a D1 02 batch ACK
+            // every PRN packets, so no ACK will arrive for this tail. After the staggered
+            // writes plus a short settle so the BLE write queue flushes, go straight to D1 03.
+            let lastWriteDelay = Double(max(0, sent - 1)) * 0.012
+            log("INFO", "Final D1 batch is partial (\(sent)/\(d1BatchSize) packets, ends at \(d1NextOffset)); not waiting for D1 02, sending D1 03 after settle")
+            d1PartialFinalPending = true
+            resetD1Watchdog(seconds: 25.0, label: "D1 03 END ACK (partial final batch)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + lastWriteDelay + 0.25) { [weak self] in
+                guard let self = self, self.d1Phase == .sendingBatches else { return }
+                self.sendD1EndTransfer()
+            }
+            return
+        }
         resetD1Watchdog(seconds: 10.0, label: "D1 02 batch ACK at \(d1NextOffset)")
     }
 
@@ -1077,7 +1106,18 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
         case (.sendingBatches, 0x02):
             if status != 0 { failFaceTransfer("D1 02 data error (err \(status))"); return }
+            if d1PartialFinalPending {
+                // Watch happened to ACK the partial final batch; the settle timer sends D1 03
+                // once the last data packets have been written, so don't jump ahead here.
+                log("RX", "D1 02 batch ACK for partial final batch; D1 03 follows after settle")
+                return
+            }
             sendNextD1Batch()
+
+        case (.waitingEnd, 0x02):
+            // Stray/late batch ACK (e.g. watch did ACK a partial final batch) while we are
+            // already finishing: ignore it instead of treating it as unexpected.
+            log("RX", "D1 02 batch ACK while waiting for D1 03 end ACK; ignored")
 
         case (.waitingEnd, 0x03):
             d1Watchdog?.cancel()
