@@ -989,7 +989,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
     private func resetD1Watchdog(seconds: Double, label: String) {
         d1Watchdog?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.failFaceTransfer("Timed out waiting for (label)")
+            self?.failFaceTransfer("Timed out waiting for \(label)")
         }
         d1Watchdog = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -1025,8 +1025,8 @@ extension WatchBLEManager: CBCentralManagerDelegate {
         let wasActive = d1Phase != .idle
         d1Phase = .idle
         faceSyncBusy = false
-        faceSyncStatus = "Failed: (reason)"
-        log("ERR", "Watch-face upload failed: (reason)")
+        faceSyncStatus = "Failed: \(reason)"
+        log("ERR", "Watch-face upload failed: \(reason)")
         if wasActive && isConnected {
             log("INFO", "Sending D1 07 stopTransfer safety guard")
             writeD1Direct(ID208Protocol.d1StopTransfer)
@@ -1062,7 +1062,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
                 }
             } catch {
                 await MainActor.run {
-                    self.failFaceTransfer("Fetch error: (error.localizedDescription)")
+                    self.failFaceTransfer("Fetch error: \(error.localizedDescription)")
                 }
             }
         }
@@ -1085,8 +1085,8 @@ extension WatchBLEManager: CBCentralManagerDelegate {
         d1Phase = .waitingOrigSize
 
         let kb = String(format: "%.1f KB", Double(lzData.count) / 1024.0)
-        faceSyncStatus = "Starting upload ((kb), chunk (d1ChunkSize)B)..."
-        log("INFO", "Watch-face D1 start ((manual ? "manual" : "hourly")): orig=(originalSize) lz=(lzData.count) sum32=0x(String(format: "%08X", sum32)) chunk=(d1ChunkSize)")
+        faceSyncStatus = "Starting upload (\(kb), chunk \(d1ChunkSize)B)..."
+        log("INFO", String(format: "Watch-face D1 start (%@): orig=%u lz=%d sum32=0x%08X chunk=%d", manual ? "manual" : "hourly", originalSize, lzData.count, sum32, d1ChunkSize))
 
         // Conn-param boost required before D1 transfer
         writeD1Direct(ID208Protocol.connParamFast0)
@@ -1096,7 +1096,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                 guard let self = self, self.d1Phase == .waitingOrigSize else { return }
                 let pkt = ID208Protocol.d1OriginalSize(originalSize: self.d1OriginalSize, compressionType: 0x02, fileName: "custom1.iwf.lz")
-                self.log("TX", "D1 08 origSize=(self.d1OriginalSize)")
+                self.log("TX", "D1 08 origSize=\(self.d1OriginalSize)")
                 self.writeD1Direct(pkt)
                 self.resetD1Watchdog(seconds: 6.0, label: "D1 08 ACK")
             }
@@ -1110,7 +1110,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
             faceSyncProgress = 0.98
             faceSyncStatus = "Verifying checksum on watch..."
             let pkt = ID208Protocol.d1EndTransfer(sum32: d1Checksum)
-            log("TX", "D1 03 endTransfer sum32=0x(String(format: "%08X", d1Checksum))")
+            log("TX", String(format: "D1 03 endTransfer sum32=0x%08X", d1Checksum))
             writeD1Direct(pkt)
             resetD1Watchdog(seconds: 12.0, label: "D1 03 END ACK")
             return
@@ -1137,7 +1137,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
         let frac = Double(d1NextOffset) / Double(max(1, d1Payload.count))
         faceSyncProgress = min(0.97, frac)
         faceSyncStatus = String(format: "Uploading P&L face... %d%% (%d/%d B)", Int(frac * 100), d1NextOffset, d1Payload.count)
-        resetD1Watchdog(seconds: 10.0, label: "D1 02 batch ACK at (d1NextOffset)")
+        resetD1Watchdog(seconds: 10.0, label: "D1 02 batch ACK at \(d1NextOffset)")
     }
 
     private func handleD1Response(_ b: [UInt8]) {
@@ -1145,40 +1145,40 @@ extension WatchBLEManager: CBCentralManagerDelegate {
         let sub = b[1]
         let status = b[2]
         if d1Phase == .idle {
-            log("RX", "D1 (idle) (ID208Protocol.hex(b))")
+            log("RX", "D1 (idle) \(ID208Protocol.hex(b))")
             return
         }
 
         switch (d1Phase, sub) {
         case (.waitingOrigSize, 0x08):
-            if status != 0 { failFaceTransfer("D1 08 rejected (err (status))"); return }
+            if status != 0 { failFaceTransfer("D1 08 rejected (err \(status))"); return }
             d1Phase = .waitingStart
             let pkt = ID208Protocol.d1StartTransfer(transferSize: UInt32(d1Payload.count), compressionType: 0x02, fileName: "custom1.iwf.lz")
-            log("TX", "D1 01 start size=(d1Payload.count)")
+            log("TX", "D1 01 start size=\(d1Payload.count)")
             writeD1Direct(pkt)
             resetD1Watchdog(seconds: 6.0, label: "D1 01 START ACK")
 
         case (.waitingStart, 0x01):
-            if status != 0 { failFaceTransfer("D1 01 rejected (err (status))"); return }
+            if status != 0 { failFaceTransfer("D1 01 rejected (err \(status))"); return }
             d1Phase = .waitingPRN
             let pkt = ID208Protocol.d1SetPRN(UInt8(d1BatchSize))
-            log("TX", "D1 05 PRN=(d1BatchSize)")
+            log("TX", "D1 05 PRN=\(d1BatchSize)")
             writeD1Direct(pkt)
             resetD1Watchdog(seconds: 6.0, label: "D1 05 PRN ACK")
 
         case (.waitingPRN, 0x05):
-            if status != 0 { failFaceTransfer("D1 05 rejected (err (status))"); return }
+            if status != 0 { failFaceTransfer("D1 05 rejected (err \(status))"); return }
             d1Phase = .sendingBatches
             sendNextD1Batch()
 
         case (.sendingBatches, 0x02):
-            if status != 0 { failFaceTransfer("D1 02 data error (err (status))"); return }
+            if status != 0 { failFaceTransfer("D1 02 data error (err \(status))"); return }
             sendNextD1Batch()
 
         case (.waitingEnd, 0x03):
             d1Watchdog?.cancel()
             d1Watchdog = nil
-            if status != 0 { failFaceTransfer("D1 03 verify failed (err (status))"); return }
+            if status != 0 { failFaceTransfer("D1 03 verify failed (err \(status))"); return }
             d1Phase = .idle
             faceSyncProgress = 1.0
             // Apply custom1.iwf via V3 0x08
@@ -1197,7 +1197,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
             endFaceBgTask()
 
         default:
-            log("RX", "D1 unexpected sub=0x(String(format: "%02X", sub)) status=(status) phase=(d1Phase)")
+            log("RX", String(format: "D1 unexpected sub=0x%02X status=%d phase=%@", sub, status, String(describing: d1Phase)))
         }
     }
 
