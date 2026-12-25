@@ -457,4 +457,75 @@ enum ID208Protocol {
         for i in 0..<6 { out.append(challenge[i] ^ mac[i]) }
         return out
     }
+
+    // MARK: 0xD1 Watch-Face File Transfer (verified on ID208 Plus / ATS3085L)
+
+    static let connParamFast0: [UInt8] = [0x03, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    static let connParamFast1: [UInt8] = [0x03, 0x35, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    static let d1StopTransfer: [UInt8] = [0xD1, 0x07] + [UInt8](repeating: 0, count: 18)
+
+    static func d1OriginalSize(originalSize: UInt32, compressionType: UInt8, fileName: String) -> [UInt8] {
+        var out: [UInt8] = [
+            0xD1, 0x08, 0xFF,
+            UInt8(originalSize & 0xFF),
+            UInt8((originalSize >> 8) & 0xFF),
+            UInt8((originalSize >> 16) & 0xFF),
+            UInt8((originalSize >> 24) & 0xFF),
+            compressionType,
+        ]
+        out.append(contentsOf: fileName.utf8)
+        return out
+    }
+
+    static func d1StartTransfer(transferSize: UInt32, compressionType: UInt8, fileName: String) -> [UInt8] {
+        var out: [UInt8] = [
+            0xD1, 0x01, 0xFF,
+            UInt8(transferSize & 0xFF),
+            UInt8((transferSize >> 8) & 0xFF),
+            UInt8((transferSize >> 16) & 0xFF),
+            UInt8((transferSize >> 24) & 0xFF),
+            compressionType,
+        ]
+        out.append(contentsOf: fileName.utf8)
+        return out
+    }
+
+    static func d1SetPRN(_ batchSize: UInt8 = 10) -> [UInt8] {
+        return [0xD1, 0x05, batchSize]
+    }
+
+    static func d1DataPacket(_ chunk: ArraySlice<UInt8>) -> [UInt8] {
+        var out: [UInt8] = [0xD1, 0x02, 0x00]
+        out.append(contentsOf: chunk)
+        return out
+    }
+
+    static func d1EndTransfer(sum32: UInt32) -> [UInt8] {
+        var out: [UInt8] = [
+            0xD1, 0x03,
+            UInt8(sum32 & 0xFF),
+            UInt8((sum32 >> 8) & 0xFF),
+            UInt8((sum32 >> 16) & 0xFF),
+            UInt8((sum32 >> 24) & 0xFF),
+        ]
+        out.append(contentsOf: [UInt8](repeating: 0, count: 14))
+        return out
+    }
+
+    /// V3 0x08 APPLY_WATCHFACE: 1 flag byte (0x01) + 30-byte zero-padded ASCII filename (without .lz).
+    static func v3ApplyWatchFace(fileName: String, seq: UInt16) -> [UInt8] {
+        var payload: [UInt8] = [0x01]
+        var nameBytes = Array(fileName.utf8.prefix(30))
+        while nameBytes.count < 30 { nameBytes.append(0) }
+        payload.append(contentsOf: nameBytes)
+        return v3Frame(cmd: 0x08, seq: seq, payload: payload)
+    }
+
+    static func additiveSum32(_ data: Data) -> UInt32 {
+        var sum: UInt32 = 0
+        for byte in data {
+            sum &+= UInt32(byte)
+        }
+        return sum
+    }
 }

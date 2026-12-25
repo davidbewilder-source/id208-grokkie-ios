@@ -253,7 +253,31 @@ final class WatchAPI {
         return try JSONDecoder().decode(PnLWeather.self, from: data)
     }
 
-    /// Upload a read-only dial-probe capture to KOHLSPC.
+    /// Fetch live FastLZ-compressed custom1.iwf.lz for ID208 Plus (320x385).
+    func fetchWatchFaceLZ(refresh: Bool = true) async throws -> (data: Data, originalSize: UInt32) {
+        let q = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        var lastError: Error = APIError.badURL
+        for path in ["/watch/face/custom1.iwf.lz", "/api/watch/face/custom1.iwf.lz"] {
+            do {
+                var req = URLRequest(url: try self.url(path, query: q))
+                req.httpMethod = "GET"
+                req.timeoutInterval = 30
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { throw APIError.http(0, "no response") }
+                if (200..<300).contains(http.statusCode), !data.isEmpty {
+                    let origStr = http.value(forHTTPHeaderField: "X-Original-Size") ?? "497278"
+                    let origSize = UInt32(origStr) ?? 497278
+                    return (data, origSize)
+                }
+                lastError = APIError.http(http.statusCode, String(data: data.prefix(200), encoding: .utf8) ?? "")
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+        /// Upload a read-only dial-probe capture to KOHLSPC.
     func postDialProbe(_ payload: [String: Any]) async throws {
         let body = try JSONSerialization.data(withJSONObject: payload)
         _ = try await withFallback(["/watch/dial-probe", "/api/watch/dial-probe"]) { p in

@@ -171,14 +171,33 @@ struct WatchTab: View {
                         }
                     }
 
-                    Card(title: "Watch Face Probe") {
-                        Text("Read-only. Asks the watch for its MTU, device info, function table, and installed watch-face list. It does not upload a watch face or write flash.")
+                    Card(title: "P&L Watch Face (ID208 Plus)") {
+                        Text("Updates custom1.iwf with live APEX + Poly P&L (320×385 dark dashboard, bottom-left clock preserved).")
                             .font(.footnote).foregroundColor(.secondary)
+                        Button(ble.faceSyncBusy ? "Uploading P&L Face..." : "Push P&L Watch Face Now") {
+                            ble.pushPnLWatchFace(manual: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!ble.isConnected || ble.faceSyncBusy || ble.streaming)
+                        if ble.faceSyncBusy {
+                            ProgressView(value: ble.faceSyncProgress)
+                        }
+                        if !ble.faceSyncStatus.isEmpty {
+                            Text(ble.faceSyncStatus).font(.footnote)
+                                .foregroundColor(ble.faceSyncStatus.hasPrefix("Failed") ? .orange : .teal)
+                        }
+                        if let t = ble.lastFaceSyncAt {
+                            Text("Last face update: \(timeString(t))").font(.caption).foregroundColor(.secondary)
+                        }
+                        Toggle("Hourly Watch-Face Sync", isOn: $ble.hourlyFaceSync)
+                        Text("Automatically refreshes custom1.iwf every hour while connected (auto-enables after your first successful push).")
+                            .font(.caption).foregroundColor(.secondary)
+                        Divider()
                         Button(ble.dialProbeBusy ? "Probing..." : "Probe Watch Faces (Read-Only)") {
                             ble.probeWatchFaces()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!ble.isConnected || ble.dialProbeBusy)
+                        .buttonStyle(.bordered)
+                        .disabled(!ble.isConnected || ble.dialProbeBusy || ble.faceSyncBusy)
                         if !ble.dialProbeStatus.isEmpty {
                             Text(ble.dialProbeStatus).font(.footnote)
                         }

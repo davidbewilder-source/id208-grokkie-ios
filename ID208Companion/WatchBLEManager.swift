@@ -537,7 +537,13 @@ final class WatchBLEManager: NSObject, ObservableObject {
             log("INFO", note)
         }
 
-        // 1. 07 40 ... watch event -> echo exact bytes
+        // 0. 0xD1 watch-face file transfer ACK
+        if b[0] == 0xD1 && b.count >= 3 {
+            handleD1Response(b)
+            return
+        }
+
+                // 1. 07 40 ... watch event -> echo exact bytes
         if b[0] == 0x07 && b[1] == 0x40 {
             enqueue(data)
             return
@@ -914,6 +920,8 @@ extension WatchBLEManager: CBCentralManagerDelegate {
         isConnected = false
         backgroundReady = false
         stopPnLWeatherTimer()
+        stopHourlyFaceTimer()
+        abortFaceTransferOnDisconnect()
         writeChar = nil
         notifyChar = nil
         streaming = false
@@ -928,6 +936,271 @@ extension WatchBLEManager: CBCentralManagerDelegate {
         }
         refreshState()
     }
+    // MARK: 0xD1 P&L Watch Face Upload + Hourly Sync
+
+    private static let hourlyFaceSyncKey = "id208.hourlyFaceSync"
+    private static let hourlyFaceUserSetKey = "id208.hourlyFaceUserSet"
+
+    @Published private(set) var faceSyncBusy = false
+    @Published private(set) var faceSyncProgress: Double = 0
+    @Published private(set) var faceSyncStatus = ""
+    @Published private(set) var lastFaceSyncAt: Date? = nil
+    @Published var hourlyFaceSync: Bool = UserDefaults.standard.bool(forKey: WatchBLEManager.hourlyFaceSyncKey) {
+        didSet {
+            UserDefaults.standard.set(hourlyFaceSync, forKey: Self.hourlyFaceSyncKey)
+            UserDefaults.standard.set(true, forKey: Self.hourlyFaceUserSetKey)
+            if hourlyFaceSync && isConnected {
+                startHourlyFaceTimer()
+            } else {
+                stopHourlyFaceTimer()
+            }
+        }
+    }
+
+    private enum D1Phase {
+        case idle, waitingOrigSize, waitingStart, waitingPRN, sendingBatches, waitingEnd
+    }
+
+    private var d1Phase: D1Phase = .idle
+    private var d1Payload: [UInt8] = []
+    private var d1OriginalSize: UInt32 = 497278
+    private var d1Checksum: UInt32 = 0
+    private var d1ChunkSize: Int = 177
+    private var d1BatchSize: Int = 10
+    private var d1NextOffset: Int = 0
+    private var d1Watchdog: DispatchWorkItem? = nil
+    private var hourlyFaceTimer: Timer? = nil
+    private var faceBgTask: UIBackgroundTaskIdentifier = .invalid
+
+    func startHourlyFaceTimer() {
+        stopHourlyFaceTimer()
+        guard hourlyFaceSync else { return }
+        hourlyFaceTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            guard let self = self, self.isConnected, self.hourlyFaceSync, !self.faceSyncBusy, !self.streaming else { return }
+            self.pushPnLWatchFace(manual: false)
+        }
+    }
+
+    func stopHourlyFaceTimer() {
+        hourlyFaceTimer?.invalidate()
+        hourlyFaceTimer = nil
+    }
+
+    private func resetD1Watchdog(seconds: Double, label: String) {
+        d1Watchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.failFaceTransfer("Timed out waiting for (label)")
+        }
+        d1Watchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func endFaceBgTask() {
+        if faceBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(faceBgTask)
+            faceBgTask = .invalid
+        }
+    }
+
+    private func writeD1Direct(_ bytes: [UInt8]) {
+        guard let p = peripheral, let c = writeChar else { return }
+        let d = Data(bytes)
+        let wt: CBCharacteristicWriteType = c.properties.contains(.write) ? .withResponse : .withoutResponse
+        p.writeValue(d, for: c, type: wt)
+    }
+
+    private func abortFaceTransferOnDisconnect() {
+        guard faceSyncBusy else { return }
+        d1Watchdog?.cancel()
+        d1Watchdog = nil
+        d1Phase = .idle
+        faceSyncBusy = false
+        faceSyncStatus = "Disconnected during watch-face upload"
+        endFaceBgTask()
+    }
+
+    private func failFaceTransfer(_ reason: String) {
+        d1Watchdog?.cancel()
+        d1Watchdog = nil
+        let wasActive = d1Phase != .idle
+        d1Phase = .idle
+        faceSyncBusy = false
+        faceSyncStatus = "Failed: (reason)"
+        log("ERR", "Watch-face upload failed: (reason)")
+        if wasActive && isConnected {
+            log("INFO", "Sending D1 07 stopTransfer safety guard")
+            writeD1Direct(ID208Protocol.d1StopTransfer)
+        }
+        endFaceBgTask()
+    }
+
+    func pushPnLWatchFace(manual: Bool = true) {
+        guard isConnected, peripheral != nil, writeChar != nil else {
+            faceSyncStatus = "Watch not connected"
+            return
+        }
+        guard !faceSyncBusy else { return }
+        guard !streaming else {
+            faceSyncStatus = "Voice stream active; try again in a moment"
+            return
+        }
+
+        faceSyncBusy = true
+        faceSyncProgress = 0
+        faceSyncStatus = "Downloading live P&L watch face..."
+        faceBgTask = UIApplication.shared.beginBackgroundTask(withName: "id208.faceUpload") { [weak self] in
+            self?.failFaceTransfer("iOS background time expired")
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (lzData, origSize) = try await WatchAPI.shared.fetchWatchFaceLZ(refresh: true)
+                let sum32 = ID208Protocol.additiveSum32(lzData)
+                await MainActor.run {
+                    self.beginD1Transfer(lzData: lzData, originalSize: origSize, sum32: sum32, manual: manual)
+                }
+            } catch {
+                await MainActor.run {
+                    self.failFaceTransfer("Fetch error: (error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func beginD1Transfer(lzData: Data, originalSize: UInt32, sum32: UInt32, manual: Bool) {
+        guard isConnected, let p = peripheral, writeChar != nil else {
+            failFaceTransfer("Watch disconnected before start")
+            return
+        }
+        let maxNoResp = p.maximumWriteValueLength(for: .withoutResponse)
+        // Confirmed ID208 Plus tx_mtu=180 -> 3-byte D1 02 00 header + 177-byte payload.
+        let mtu = max(20, min(180, maxNoResp))
+        d1ChunkSize = max(17, mtu - 3)
+        d1BatchSize = 10
+        d1Payload = Array(lzData)
+        d1OriginalSize = originalSize
+        d1Checksum = sum32
+        d1NextOffset = 0
+        d1Phase = .waitingOrigSize
+
+        let kb = String(format: "%.1f KB", Double(lzData.count) / 1024.0)
+        faceSyncStatus = "Starting upload ((kb), chunk (d1ChunkSize)B)..."
+        log("INFO", "Watch-face D1 start ((manual ? "manual" : "hourly")): orig=(originalSize) lz=(lzData.count) sum32=0x(String(format: "%08X", sum32)) chunk=(d1ChunkSize)")
+
+        // Conn-param boost required before D1 transfer
+        writeD1Direct(ID208Protocol.connParamFast0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self = self, self.d1Phase == .waitingOrigSize else { return }
+            self.writeD1Direct(ID208Protocol.connParamFast1)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self = self, self.d1Phase == .waitingOrigSize else { return }
+                let pkt = ID208Protocol.d1OriginalSize(originalSize: self.d1OriginalSize, compressionType: 0x02, fileName: "custom1.iwf.lz")
+                self.log("TX", "D1 08 origSize=(self.d1OriginalSize)")
+                self.writeD1Direct(pkt)
+                self.resetD1Watchdog(seconds: 6.0, label: "D1 08 ACK")
+            }
+        }
+    }
+
+    private func sendNextD1Batch() {
+        guard d1Phase == .sendingBatches, isConnected else { return }
+        if d1NextOffset >= d1Payload.count {
+            d1Phase = .waitingEnd
+            faceSyncProgress = 0.98
+            faceSyncStatus = "Verifying checksum on watch..."
+            let pkt = ID208Protocol.d1EndTransfer(sum32: d1Checksum)
+            log("TX", "D1 03 endTransfer sum32=0x(String(format: "%08X", d1Checksum))")
+            writeD1Direct(pkt)
+            resetD1Watchdog(seconds: 12.0, label: "D1 03 END ACK")
+            return
+        }
+
+        var chunks: [ArraySlice<UInt8>] = []
+        var off = d1NextOffset
+        for _ in 0..<d1BatchSize {
+            if off >= d1Payload.count { break }
+            let end = min(off + d1ChunkSize, d1Payload.count)
+            chunks.append(d1Payload[off..<end])
+            off = end
+        }
+        d1NextOffset = off
+
+        for (idx, chunk) in chunks.enumerated() {
+            let delay = Double(idx) * 0.012
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, self.d1Phase == .sendingBatches else { return }
+                self.writeD1Direct(ID208Protocol.d1DataPacket(chunk))
+            }
+        }
+
+        let frac = Double(d1NextOffset) / Double(max(1, d1Payload.count))
+        faceSyncProgress = min(0.97, frac)
+        faceSyncStatus = String(format: "Uploading P&L face... %d%% (%d/%d B)", Int(frac * 100), d1NextOffset, d1Payload.count)
+        resetD1Watchdog(seconds: 10.0, label: "D1 02 batch ACK at (d1NextOffset)")
+    }
+
+    private func handleD1Response(_ b: [UInt8]) {
+        guard b.count >= 3 else { return }
+        let sub = b[1]
+        let status = b[2]
+        if d1Phase == .idle {
+            log("RX", "D1 (idle) (ID208Protocol.hex(b))")
+            return
+        }
+
+        switch (d1Phase, sub) {
+        case (.waitingOrigSize, 0x08):
+            if status != 0 { failFaceTransfer("D1 08 rejected (err (status))"); return }
+            d1Phase = .waitingStart
+            let pkt = ID208Protocol.d1StartTransfer(transferSize: UInt32(d1Payload.count), compressionType: 0x02, fileName: "custom1.iwf.lz")
+            log("TX", "D1 01 start size=(d1Payload.count)")
+            writeD1Direct(pkt)
+            resetD1Watchdog(seconds: 6.0, label: "D1 01 START ACK")
+
+        case (.waitingStart, 0x01):
+            if status != 0 { failFaceTransfer("D1 01 rejected (err (status))"); return }
+            d1Phase = .waitingPRN
+            let pkt = ID208Protocol.d1SetPRN(UInt8(d1BatchSize))
+            log("TX", "D1 05 PRN=(d1BatchSize)")
+            writeD1Direct(pkt)
+            resetD1Watchdog(seconds: 6.0, label: "D1 05 PRN ACK")
+
+        case (.waitingPRN, 0x05):
+            if status != 0 { failFaceTransfer("D1 05 rejected (err (status))"); return }
+            d1Phase = .sendingBatches
+            sendNextD1Batch()
+
+        case (.sendingBatches, 0x02):
+            if status != 0 { failFaceTransfer("D1 02 data error (err (status))"); return }
+            sendNextD1Batch()
+
+        case (.waitingEnd, 0x03):
+            d1Watchdog?.cancel()
+            d1Watchdog = nil
+            if status != 0 { failFaceTransfer("D1 03 verify failed (err (status))"); return }
+            d1Phase = .idle
+            faceSyncProgress = 1.0
+            // Apply custom1.iwf via V3 0x08
+            v3Seq &+= 1
+            let applyPkt = ID208Protocol.v3ApplyWatchFace(fileName: "custom1.iwf", seq: v3Seq)
+            log("TX", "V3 0x08 apply custom1.iwf")
+            enqueue(Data(applyPkt))
+            lastFaceSyncAt = Date()
+            faceSyncBusy = false
+            faceSyncStatus = "P&L watch face updated!"
+            log("INFO", "Watch-face upload complete and applied (custom1.iwf)")
+            // Default hourly sync ON automatically after first successful test unless user explicitly turned it off
+            if !UserDefaults.standard.bool(forKey: Self.hourlyFaceUserSetKey) {
+                hourlyFaceSync = true
+            }
+            endFaceBgTask()
+
+        default:
+            log("RX", "D1 unexpected sub=0x(String(format: "%02X", sub)) status=(status) phase=(d1Phase)")
+        }
+    }
+
 }
 
 extension WatchBLEManager: CBPeripheralDelegate {
@@ -970,6 +1243,7 @@ extension WatchBLEManager: CBPeripheralDelegate {
                 // Bot P&L -> Weather screen: sync shortly after connect, then every 5 minutes.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.syncPnLWeather() }
                 startPnLWeatherTimer()
+                startHourlyFaceTimer()
             }
             refreshState()
         }
